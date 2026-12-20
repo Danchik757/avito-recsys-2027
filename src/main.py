@@ -1,7 +1,3 @@
-import argparse
-import csv
-from pathlib import Path
-from shlex import quote
 from time import perf_counter
 
 import duckdb
@@ -11,7 +7,6 @@ HOUR = 3_600_000_000
 POPULAR_LIMIT = 150
 PERSONAL_LIMIT = 80
 BATCH_SIZE = 10_000
-MODELS = ("baseline", "personal", "long", "hybrid")
 FEATURES = (
     "popular_rank", "personal_rank", "neighbor_rank", "personal_views",
     "personal_favorite", "age_hours", "messages", "favorites", "views",
@@ -20,10 +15,6 @@ FEATURES = (
 
 
 CONTEXT_FEATURES = ("same_location", "daily_views", "daily_messages", "last_event_age_hours")
-
-
-def catboost_path(scratch, basic):
-    return scratch / ("model.cbm" if basic else "model_extended.cbm")
 
 
 def connect(data_dir, scratch):
@@ -408,60 +399,6 @@ def rank_batch(db, model, limit, extended=False):
         slot += POPULAR_LIMIT
 
 
-def candidate_features(db, with_labels=False, extended=False):
-    import numpy as np
-
-    # Порядок строк используется и при записи предсказаний обратно в DuckDB.
-    names = FEATURES + CONTEXT_FEATURES if extended else FEATURES
-    features_sql = ", ".join(f"a.{name}::FLOAT AS {name}" for name in names)
-    targets_sql = ", (l.item_id IS NOT NULL)::UTINYINT AS target" if with_labels else ""
-    join_sql = "LEFT JOIN labels l USING (request_id, item_id)" if with_labels else ""
-    data = db.execute(f"""
-        SELECT {features_sql}{targets_sql}
-        FROM ranked a {join_sql}
-        ORDER BY a.request_id, a.position
-    """).fetchnumpy()
-    features = np.column_stack([np.ma.filled(data[name], np.nan) for name in names])
-    return features, data.get("target")
-
-
-def load_catboost(path):
-    if not path.is_file():
-        basic = " --basic-features" if path.name == "model.cbm" else ""
-        scratch = quote(str(path.parent))
-        raise SystemExit(
-            f"Модель CatBoost отсутствует: {path}\n"
-            f"Обучите её командой .venv/bin/python validation.py --cutoff-hours -72 "
-            f"--model catboost --scratch {scratch}{basic}"
-        )
-
-    from catboost import CatBoostClassifier
-
-    model = CatBoostClassifier()
-    model.load_model(str(path))
-    return model
-
-
-def rerank(db, model, extended=False):
-    features, _ = candidate_features(db, extended=extended)
-    if not len(features):
-        return
-    scores = model.predict(features, prediction_type="RawFormulaVal", thread_count=4)
-    db.execute("""
-        CREATE OR REPLACE TEMP TABLE ranked AS
-        WITH candidates AS (
-            SELECT request_id, item_id, position,
-                   row_number() OVER (ORDER BY request_id, position) AS row_id
-            FROM ranked
-        ), predictions AS (
-            SELECT score, row_id FROM unnest($1::DOUBLE[]) WITH ORDINALITY AS p(score, row_id)
-        )
-        SELECT request_id, item_id,
-               row_number() OVER (PARTITION BY request_id ORDER BY score DESC, position) AS position
-        FROM candidates JOIN predictions USING (row_id)
-    """, [scores.tolist()])
-
-
 def prepare_batches(db):
     db.execute("""
         CREATE TEMP TABLE ordered_requests AS
@@ -477,69 +414,3 @@ def set_batch(db, start):
         SELECT request_id, user_id, anchor_item_id, microcat_id, region_id, anchor_location_id
         FROM ordered_requests WHERE row_id > $1 AND row_id <= $2
     """, [start, start + BATCH_SIZE])
-
-
-def export(db, data_dir, output_dir, model, reranker=None, extended=False):
-    start_time = perf_counter()
-    prepare_snapshot(db, data_dir, 0)
-    prepare_contacts(db, 0)
-    db.execute("CREATE TEMP VIEW active_requests AS SELECT * FROM requests")
-    prepare_candidates(db, 0, (model,))
-    prepare_fallback(db)
-    if extended:
-        prepare_item_context(db, 0)
-    total = prepare_batches(db)
-    small_ids = {
-        row[0] for row in db.execute(
-            "SELECT request_id FROM read_parquet(?)", [str(data_dir / "requests.parquet")]
-        ).fetchall()
-    }
-    output_dir.mkdir(parents=True, exist_ok=True)
-    small_path = output_dir / "answer.csv"
-    large_path = output_dir / "answer_extra.csv"
-    small_count = 0
-    with small_path.open("w", encoding="utf-8", newline="") as small_file, large_path.open(
-        "w", encoding="utf-8", newline=""
-    ) as large_file:
-        small = csv.writer(small_file, lineterminator="\n")
-        large = csv.writer(large_file, lineterminator="\n")
-        for writer in (small, large):
-            writer.writerow(("request_id", "item_ids"))
-        for start in range(0, total, BATCH_SIZE):
-            set_batch(db, start)
-            rank_batch(db, model, 100 if reranker else 10, extended=extended)
-            if reranker:
-                rerank(db, reranker, extended=extended)
-            rows = db.execute("""
-                SELECT b.request_id, coalesce(string_agg(a.item_id::VARCHAR, ' ' ORDER BY a.position), '')
-                FROM batch b LEFT JOIN ranked a USING (request_id)
-                WHERE a.position <= 10 OR a.position IS NULL
-                GROUP BY b.request_id ORDER BY b.request_id
-            """).fetchall()
-            large.writerows(rows)
-            for request_id, item_ids in rows:
-                if request_id in small_ids:
-                    small.writerow((request_id, item_ids))
-                    small_count += 1
-            print(f"Экспорт {start + len(rows):,}/{total:,}", flush=True)
-    if small_count != len(small_ids) or small_path.stat().st_size > 5_000_000:
-        raise ValueError("answer.csv не соответствует числу запросов или лимиту размера")
-    print(f"Экспорт занял {perf_counter() - start_time:.1f} с")
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Рекомендации объявлений")
-    parser.add_argument("--data-dir", type=Path, default=Path("public_dataset"))
-    parser.add_argument("--scratch", type=Path, default=Path(".scratch"))
-    parser.add_argument("--output-dir", type=Path, default=Path("."))
-    parser.add_argument("--model", choices=(*MODELS, "catboost"), default="catboost")
-    parser.add_argument("--basic-features", action="store_true")
-    args = parser.parse_args()
-    extended = args.model == "catboost" and not args.basic_features
-    reranker = load_catboost(catboost_path(args.scratch, args.basic_features)) if args.model == "catboost" else None
-    with connect(args.data_dir, args.scratch) as db:
-        export(db, args.data_dir, args.output_dir, "hybrid" if reranker else args.model, reranker, extended=extended)
-
-
-if __name__ == "__main__":
-    main()

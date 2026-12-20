@@ -1,0 +1,199 @@
+from enrich import FEATURES as EXTRA_FEATURES, enriched_query
+from main import CONTEXT_FEATURES, FEATURES, HOUR
+
+
+SOURCE_RANKS = ("alt_position", "multi_rank", "anchor_location_rank", "preferred_location_rank", "growth_rank", "group_rank")
+
+
+def prepare_location_sources(db, cutoff):
+    db.execute("""
+        CREATE TEMP TABLE activity AS
+        SELECT item_id, count(*) FILTER (WHERE event_type='view' AND event_time_offset_us>$3) AS v6,
+               count(*) FILTER (WHERE event_type='view') AS v24,
+               count(*) FILTER (WHERE event_type='first_text_message' AND event_time_offset_us>$3) AS m6,
+               count(*) FILTER (WHERE event_type='first_text_message') AS m24,
+               count(*) FILTER (WHERE event_type='favorite') AS f24,
+               ($2 - max(event_time_offset_us)) / $4 AS last_event_age_hours
+        FROM history
+        WHERE event_time_offset_us>$1 AND event_time_offset_us<=$2
+        GROUP BY item_id
+    """, [cutoff-24*HOUR, cutoff, cutoff-6*HOUR, HOUR])
+    db.execute("""
+        CREATE TEMP TABLE group_items AS
+        SELECT i.item_id,i.microcat_id,i.region_id,i.location_id,
+               row_number() OVER (PARTITION BY i.microcat_id,i.region_id
+                   ORDER BY m24 DESC NULLS LAST,f24 DESC NULLS LAST,v24 DESC NULLS LAST,i.item_id) AS group_rank
+        FROM items i SEMI JOIN (SELECT DISTINCT microcat_id,region_id FROM requests) r USING (microcat_id,region_id)
+        LEFT JOIN activity a USING (item_id)
+        ORDER BY group_rank
+    """)
+    db.execute("""
+        CREATE TEMP TABLE location_items AS
+        SELECT i.microcat_id,i.region_id,i.location_id,i.item_id,
+               row_number() OVER (PARTITION BY i.microcat_id,i.region_id,i.location_id
+                   ORDER BY m24 DESC,f24 DESC,v24 DESC,i.item_id) AS rank
+        FROM activity JOIN items i USING (item_id)
+        SEMI JOIN (SELECT DISTINCT microcat_id,region_id FROM requests) r USING (microcat_id,region_id)
+        WHERE i.location_id IS NOT NULL
+        QUALIFY rank<=120
+    """)
+    db.execute("""
+        CREATE TEMP TABLE growth_items AS
+        SELECT i.microcat_id,i.region_id,i.item_id,
+               row_number() OVER (PARTITION BY i.microcat_id,i.region_id
+                   ORDER BY (v6 + 4.0*m6) / sqrt(5 + v24 + 4.0*m24) DESC,i.item_id) AS growth_rank
+        FROM activity JOIN items i USING (item_id)
+        SEMI JOIN (SELECT DISTINCT microcat_id,region_id FROM requests) r USING (microcat_id,region_id)
+        WHERE v6 + m6 > 0
+        QUALIFY growth_rank<=150
+    """)
+    db.execute("""
+        CREATE TEMP TABLE preferred_locations AS
+        SELECT h.user_id,h.microcat_id,h.region_id,h.location_id,
+               row_number() OVER (PARTITION BY h.user_id,h.microcat_id,h.region_id
+                   ORDER BY count(*) DESC,max(event_time_offset_us) DESC,h.location_id) AS preference
+        FROM history h
+        SEMI JOIN (SELECT DISTINCT user_id,microcat_id,region_id FROM requests) r
+            USING (user_id,microcat_id,region_id)
+        WHERE event_type='view' AND h.location_id IS NOT NULL
+          AND event_time_offset_us>$1 AND event_time_offset_us<=$2
+        GROUP BY h.user_id,h.microcat_id,h.region_id,h.location_id
+        QUALIFY preference<=3
+    """, [cutoff-18*24*HOUR, cutoff])
+
+
+def build_sources(db):
+    db.execute("""
+        CREATE OR REPLACE TEMP TABLE source_rows AS
+        WITH local AS (
+            SELECT r.request_id,l.item_id,l.rank AS anchor_location_rank
+            FROM batch r JOIN location_items l ON l.microcat_id=r.microcat_id
+                AND l.region_id=r.region_id AND l.location_id=r.anchor_location_id
+        ), preferred_items AS (
+            SELECT r.request_id,l.item_id,min(120*(p.preference-1)+l.rank) AS ordinal
+            FROM batch r JOIN preferred_locations p USING (user_id,microcat_id,region_id)
+            JOIN location_items l USING (microcat_id,region_id,location_id)
+            GROUP BY r.request_id,l.item_id
+        ), preferred AS (
+            SELECT request_id,item_id,row_number() OVER (
+                PARTITION BY request_id ORDER BY ordinal,item_id) AS preferred_location_rank
+            FROM preferred_items QUALIFY preferred_location_rank<=180
+        ), sources AS (
+            SELECT request_id,item_id,position AS alt_position,personal_rank IS NOT NULL AS personal FROM alt_rich
+            UNION ALL BY NAME
+            SELECT request_id,item_id,multi_rank FROM wide_graph WHERE multi_rank<=500
+            UNION ALL BY NAME SELECT * FROM local
+            UNION ALL BY NAME SELECT * FROM preferred
+            UNION ALL BY NAME
+            SELECT r.request_id,i.item_id,i.growth_rank FROM batch r
+            JOIN growth_items i USING (microcat_id,region_id)
+            UNION ALL BY NAME
+            SELECT r.request_id,i.item_id,i.group_rank FROM batch r
+            JOIN (SELECT * FROM group_items WHERE group_rank<=500) i USING (microcat_id,region_id)
+        )
+        SELECT s.* FROM sources s JOIN batch r USING (request_id)
+        SEMI JOIN items i ON i.item_id=s.item_id AND i.microcat_id=r.microcat_id AND i.region_id=r.region_id
+        ANTI JOIN contacts c ON c.user_id=r.user_id AND c.item_id=s.item_id
+        WHERE s.item_id<>r.anchor_item_id
+    """)
+
+
+def fuse(db):
+    ranks = ", ".join(f"max({rank}) AS {rank}" for rank in SOURCE_RANKS)
+    weights = (2.0, 1.4, 1.0, 1.1, 0.9, 0.55)
+    rrf = " + ".join(f"coalesce(round({weight * 1e8} / (60 + {rank}))::BIGINT, 0)"
+                     for rank, weight in zip(SOURCE_RANKS, weights))
+    db.execute(f"""
+        CREATE OR REPLACE TEMP TABLE wider AS
+        WITH grouped AS (
+            SELECT request_id,item_id,bool_or(personal) AS personal,{ranks}
+            FROM source_rows GROUP BY request_id,item_id
+        )
+        SELECT request_id,item_id, {", ".join(SOURCE_RANKS)}, {rrf} AS wide_rrf_score,
+               row_number() OVER (PARTITION BY request_id
+                   ORDER BY CASE WHEN personal OR alt_position<=90 THEN 0 ELSE 1 END,
+                            ({rrf}) DESC,item_id) AS position
+        FROM grouped QUALIFY position<=100
+    """)
+    db.execute("""
+        CREATE OR REPLACE TEMP TABLE deficient AS
+        SELECT r.*,coalesce(n,0) AS n
+        FROM batch r LEFT JOIN (
+            SELECT request_id,count(*) AS n FROM wider GROUP BY request_id
+        ) a USING (request_id)
+        WHERE coalesce(n,0)<100
+    """)
+    start = 500
+    while db.execute("SELECT EXISTS (FROM deficient)").fetchone()[0]:
+        db.execute("""
+            CREATE OR REPLACE TEMP TABLE fallback_page AS
+            SELECT i.* FROM group_items i SEMI JOIN deficient r USING (microcat_id,region_id)
+            WHERE group_rank>$1 AND group_rank<=$2
+        """, [start, start+500])
+        if not db.execute("SELECT EXISTS (FROM fallback_page)").fetchone()[0]:
+            break
+        db.execute("""
+            INSERT INTO wider (request_id,item_id,group_rank,wide_rrf_score,position)
+            SELECT r.request_id,i.item_id,i.group_rank,0,
+                   r.n+row_number() OVER (PARTITION BY r.request_id ORDER BY i.group_rank) AS position
+            FROM deficient r JOIN fallback_page i USING (microcat_id,region_id)
+            ANTI JOIN contacts c ON c.user_id=r.user_id AND c.item_id=i.item_id
+            ANTI JOIN wider w ON w.request_id=r.request_id AND w.item_id=i.item_id
+            WHERE i.item_id<>r.anchor_item_id QUALIFY position<=100
+        """)
+        start += 500
+        db.execute("""
+            CREATE OR REPLACE TEMP TABLE deficient AS
+            SELECT r.* REPLACE (coalesce(a.n,0) AS n)
+            FROM deficient r LEFT JOIN (SELECT request_id,count(*) AS n FROM wider GROUP BY request_id) a
+                USING (request_id)
+            SEMI JOIN (SELECT * FROM fallback_page WHERE group_rank=$1) p USING (microcat_id,region_id)
+            WHERE coalesce(a.n,0)<100
+        """, [start])
+
+
+
+def prepare_output(db, graph_columns):
+    db.execute("""
+        CREATE OR REPLACE TEMP VIEW pool AS
+        SELECT w.*,r.user_id,r.anchor_item_id,r.microcat_id,r.region_id,
+               a.popular_rank,a.personal_rank,a.neighbor_rank
+        FROM wider w JOIN batch r USING (request_id)
+        LEFT JOIN alt_rich a USING (request_id,item_id)
+    """)
+    existing = {row[0] for row in db.execute("DESCRIBE alt_rich").fetchall()}
+    reserved = {"request_id", "item_id", "position", "target", "n", "user_id",
+                "anchor_item_id", "microcat_id", "region_id", "anchor_location_id", "location_id"}
+    expected = (*FEATURES, *CONTEXT_FEATURES, *EXTRA_FEATURES, "old_rank", "graph_rank",
+                "graph_score", "graph_users", "graph_seeds", "rrf_score")
+    missing = (set(expected) - {"position"}) - existing
+    if missing:
+        raise ValueError(f"В alt_rich отсутствуют признаки: {sorted(missing)}")
+    base = []
+    contextual = {
+        "same_location": "(r.anchor_location_id=i.location_id)::INT",
+        "daily_views": "coalesce(t.v24,0)",
+        "daily_messages": "coalesce(t.m24,0)",
+        "last_event_age_hours": "t.last_event_age_hours",
+    }
+    for name in expected:
+        if name == "position":
+            continue
+        if name in EXTRA_FEATURES:
+            base.append(f"CASE WHEN a.item_id IS NULL THEN p.{name} ELSE a.{name} END AS {name}")
+        elif name in contextual:
+            base.append(f"CASE WHEN a.item_id IS NULL THEN {contextual[name]} ELSE a.{name} END AS {name}")
+        else:
+            base.append(f"a.{name}")
+    graph = [f"g.{name}" for name in graph_columns if name not in reserved | set(SOURCE_RANKS)]
+    ranks = [f"p.{name}" for name in (*SOURCE_RANKS, "wide_rrf_score")]
+    return f"""
+        SELECT p.request_id,p.item_id,p.position,
+               {", ".join(base + ranks + graph)}
+        FROM ({enriched_query()}) p
+        LEFT JOIN alt_rich a USING (request_id,item_id)
+        LEFT JOIN wide_graph g USING (request_id,item_id)
+        LEFT JOIN activity t ON t.item_id=p.item_id
+        LEFT JOIN items i ON i.item_id=p.item_id
+        JOIN batch r ON r.request_id=p.request_id
+    """
