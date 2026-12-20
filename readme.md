@@ -41,3 +41,21 @@ python src/audit.py --small output/answer.csv --extra output/answer_extra.csv
 
     2805224d572bb0f8a78fb6fa6db7b00cb194b24b3176113cb93877be5a9fba51  answer.csv
     3b7d7019385d6a4eaa790fb706c1eee4a2913011fa8640f787c177bb1250880b  answer_extra.csv
+
+## Пересчёт ансамбля на Linux x86-64
+
+Для пересчёта признаков нужен g++ с C++17. Следующие команды строят пул из исходных Parquet, применяют обе обученные модели и объединяют их результат с базовой выдачей. Для точного восстановления из сохранённых предсказаний достаточно команды replay выше.
+
+```bash
+python -m pip install -r ensemble/requirements.txt
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 PYTHONHASHSEED=42
+mkdir -p work
+git show 51f010b:answer_extra.csv > work/base.csv
+python ensemble/build_base.py --data public_dataset --out work/base
+python ensemble/server_export.py prepare --project . --data public_dataset --out work/production
+python ensemble/retrieval.py --hours 0 --requests work/production/requests_0.parquet --data public_dataset --out work/production/retrieval_0.parquet
+python ensemble/legacy_test_build.py --data public_dataset --cached work/base --reference-code ensemble/reference_code --out work/reference
+python ensemble/augmented_test.py --data public_dataset --project . --production work/production --request-map work/base/request_ids.parquet --reference work/reference --out work/augmented
+python ensemble/server_export.py score --data public_dataset --out work/results --run ensemble/weights --runs-root ensemble/runs --features-path work/augmented/augmented_0.parquet --request-map work/base/request_ids.parquet --threads 4 --batch-size 2000
+python ensemble/server_export.py merge --data public_dataset --out work/results --scored work/results/scored_weights.csv --fallback work/base.csv
+```
