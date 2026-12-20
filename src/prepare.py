@@ -1,6 +1,10 @@
-import sys
+import argparse
+import hashlib
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+import duckdb
 
 import candidate_pool
 import enrich
@@ -80,6 +84,41 @@ def prepare(hour, data=Path("public_dataset"), root=Path("work")):
         candidate_pool.expand(db, root, hour)
 
 
+def use_snapshot(snapshot, root=Path("work")):
+    snapshot = snapshot.resolve()
+    manifest = json.loads(Path("models/snapshot.json").read_text())
+    for name, expected in manifest.items():
+        with (snapshot / name).open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != expected:
+                raise ValueError(f"{name}: другой снимок")
+
+    root.mkdir(exist_ok=True, parents=True)
+    links = [root / name for name in manifest if name != "ids.parquet"]
+    ids = root / "ids.parquet"
+    for path in [*links, ids]:
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(path)
+    with duckdb.connect() as db:
+        db.read_parquet(str(snapshot / "ids.parquet")).create_view("snapshot_ids")
+        db.read_parquet(str(snapshot / "augmented_0.parquet")).create_view("snapshot_candidates")
+        write_parquet(db, """
+            SELECT request_id, external_id
+            FROM snapshot_ids SEMI JOIN snapshot_candidates USING (request_id)
+            ORDER BY request_id
+        """, ids)
+    for link in links:
+        link.symlink_to(snapshot / link.name)
+
+
 if __name__ == "__main__":
-    for hour in map(int, sys.argv[1:] or [0]):
-        prepare(hour)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("hours", nargs="*", type=int)
+    parser.add_argument("--snapshot", type=Path)
+    args = parser.parse_args()
+    if args.snapshot:
+        if args.hours:
+            parser.error("укажите снимок или часы")
+        use_snapshot(args.snapshot)
+    else:
+        for hour in args.hours or [0]:
+            prepare(hour)

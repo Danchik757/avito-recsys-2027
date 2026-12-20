@@ -98,5 +98,6 @@ def evaluate(root, hour, models):
 
 if __name__ == "__main__":
     models = load_models(train())
-    for hour in (*DEV, CONTROL):
+    hours = (*DEV, CONTROL) if (WORK / f"augmented_{CONTROL}.parquet").is_file() else DEV
+    for hour in hours:
         print(hour, evaluate(WORK, hour, models).mean())

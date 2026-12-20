@@ -33,4 +33,21 @@ python src/predict.py work/models
 python src/audit.py output
 ```
 
-</details>
+## Побайтовый повтор результата
+
+Для результата на Stepik 0,17091 использован исходный снимок признаков LightGBM. В нём пять файлов `augmented_*.parquet`, четыре файла `labels_*.parquet` и таблица `ids.parquet`. Признаки и метки хранятся отдельно, их контрольные суммы записаны в [snapshot.json](models/snapshot.json).
+
+В чистой рабочей папке с `public_dataset/` выполните
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=1 PYTHONHASHSEED=42
+python src/prepare.py --snapshot /путь/к/снимку
+python src/base.py
+python src/train.py
+python src/predict.py work/models
+cmp output/answer.csv answer.csv
+cmp output/answer_extra.csv answer_extra.csv
+python src/audit.py output
+```
+
+Команды заново обучают CatBoost и обе LightGBM. CatBoost строится из истории, LightGBM — из сохранённых признаков и меток исходного эксперимента. На vg-iai с Python 3.12 обе модели LightGBM и оба итоговых CSV совпали с исходными побайтно. При построении признаков через `prepare.py` с временными срезами оценки похожести могут отличаться. На vg-iai такой пересчёт изменил 8 583 строки в каждом CSV.
