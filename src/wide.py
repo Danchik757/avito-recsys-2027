@@ -2,23 +2,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from main import write_parquet
 from enrich import FEATURES as EXTRA_FEATURES, enriched_query, prepare_features
-from main import CONTEXT_FEATURES, FEATURES, HOUR, connect, prepare_snapshot
+from main import CONTEXT_FEATURES, FEATURES, HOUR, connect, write_parquet
 
 
 SOURCE_RANKS = ("alt_position", "multi_rank", "anchor_location_rank", "preferred_location_rank", "growth_rank", "group_rank")
-
-
-def load_inputs(db, data_dir, root, hours):
-    cutoff = hours * HOUR
-    prepare_snapshot(db, data_dir, cutoff)
-    db.execute("""
-        CREATE OR REPLACE TEMP TABLE requests AS
-        SELECT * FROM read_parquet($1)
-    """, [str(root / f"requests_{hours}.parquet")])
-    for name in ("contacts", "alt_rich"):
-        db.read_parquet(str(root / f"{name}_{hours}.parquet")).create_view(name)
 
 
 def prepare_location_sources(db, cutoff):
@@ -246,7 +234,8 @@ def run(hours, data_dir, root):
         stage = Path(temporary)
         with connect(data_dir, stage / "scratch") as db:
             db.execute("SET preserve_insertion_order = false")
-            load_inputs(db,data_dir,root,hours)
+            for name in ("items", "requests", "contacts", "alt_rich"):
+                db.read_parquet(str(root / f"{name}_{hours}.parquet")).create_view(name)
             build(db,cutoff)
             graph_columns = [row[0] for row in db.execute("DESCRIBE wide_graph").fetchall()]
             prepare_location_sources(db,cutoff)

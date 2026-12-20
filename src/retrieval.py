@@ -1,10 +1,6 @@
 """поиск похожих объявлений по категориям"""
 
-import argparse
-import gc
-import json
-from pathlib import Path
-from time import perf_counter
+from tempfile import TemporaryDirectory
 
 import duckdb
 import numpy as np
@@ -15,10 +11,10 @@ HOUR = 3_600_000_000
 DEFAULT_MODELS = ('bm25', 'tfidf', 'cosine', 'userknn', 'rp3beta', 'p3alpha', 'ease')
 
 
-def load_slice(db, args):
-    cutoff = args.hours * HOUR
-    db.read_parquet(str(args.data / 'history.parquet')).create_view('history')
-    db.read_parquet(str(args.requests)).create_view('requests')
+def load_slice(db, data, root, hour):
+    cutoff = hour * HOUR
+    db.read_parquet(str(data / 'history.parquet')).create_view('history')
+    db.read_parquet(str(root / f"requests_{hour}.parquet")).create_view('requests')
     requests = db.execute('''
         SELECT request_id, user_id, anchor_item_id, microcat_id, region_id FROM requests
         WHERE microcat_id IS NOT NULL AND region_id IS NOT NULL AND anchor_item_id IS NOT NULL
@@ -40,8 +36,8 @@ def load_slice(db, args):
             ORDER BY max(event_time_offset_us) DESC, item_id
         ) <= 100
         ORDER BY microcat_id, region_id, user_id, item_id
-    ''', [cutoff - args.lookback * HOUR, cutoff, HOUR])
-    contacts = db.read_parquet(str(args.contacts)).df()
+    ''', [cutoff - 168 * HOUR, cutoff, HOUR])
+    contacts = db.read_parquet(str(root / f"contacts_{hour}.parquet")).df()
     return requests, contacts.groupby('user_id', sort=False).item_id.agg(set).to_dict()
 
 
@@ -77,65 +73,55 @@ def encode_group(events, q):
     return R, binary, Q, items, np.where(found, user_rows, -1)
 
 
-def fit_scores(name, args, R, binary, Q, user_rows):
-    start = perf_counter()
-    k = min(args.neighbors + 1, R.shape[1])
+def fit_scores(name, R, binary, Q, user_rows):
+    k = min(121, R.shape[1])
     if name in ('bm25', 'tfidf', 'cosine'):
         from implicit.nearest_neighbours import BM25Recommender, CosineRecommender, TFIDFRecommender
         if name == 'bm25':
-            k1, b = args.bm25_k1, args.bm25_b
-            model = BM25Recommender(K=k, K1=k1, B=b, num_threads=args.threads)
+            model = BM25Recommender(K=k, K1=1.2, B=.75, num_threads=2)
         elif name == 'tfidf':
-            model = TFIDFRecommender(K=k, num_threads=args.threads)
+            model = TFIDFRecommender(K=k, num_threads=2)
         else:
-            model = CosineRecommender(K=k, num_threads=args.threads)
+            model = CosineRecommender(K=k, num_threads=2)
         model.fit(R, show_progress=False)
         matrix = model.similarity
     elif name in ('rp3beta', 'p3alpha', 'userknn'):
         import similaripy as sim
-        opts = dict(verbose=False, format_output='csr', num_threads=args.threads)
+        opts = dict(verbose=False, format_output='csr', num_threads=2)
         if name == 'userknn':
             warm = np.flatnonzero(np.diff(Q.indptr))
             if not len(warm):
-                return sparse.csr_matrix(Q.shape), None, perf_counter() - start, 0.0
+                return sparse.csr_matrix(Q.shape), None
             knn = sim.cosine(Q[warm], R.T.tocsr(), k=min(61, R.shape[0]), **opts).tocoo()
             rows = warm[knn.row]
             other_user = knn.col != user_rows[rows]
             similarity = sparse.csr_matrix((knn.data[other_user], (rows[other_user], knn.col[other_user])),
                                            shape=(Q.shape[0], R.shape[0]))
             similarity.eliminate_zeros()
-            fit = perf_counter() - start
-            return similarity @ R, None, fit, perf_counter() - start - fit
+            return similarity @ R, None
         opts['target_rows'] = np.unique(Q.indices)
         if not len(opts['target_rows']):
-            return sparse.csr_matrix(Q.shape), None, perf_counter() - start, 0.0
+            return sparse.csr_matrix(Q.shape), None
         if name == 'rp3beta':
-            alpha, beta = args.graph_alpha, args.graph_beta
-            matrix = sim.rp3beta(binary.T.tocsr(), alpha=alpha, beta=beta, k=k, **opts)
+            matrix = sim.rp3beta(binary.T.tocsr(), alpha=.65, beta=.35, k=k, **opts)
         else:
-            matrix = sim.p3alpha(binary.T.tocsr(), alpha=args.graph_alpha, k=k, **opts)
+            matrix = sim.p3alpha(binary.T.tocsr(), alpha=.65, k=k, **opts)
     elif name == 'ease':
         counts = np.asarray(binary.sum(axis=0)).ravel()
-        keep = np.lexsort((np.arange(len(counts)), -counts))[:args.ease_limit]
-        # память на шесть массивов и разреженную матрицу
-        estimated_mib = len(keep) ** 2 * (6 * 8 + 8 + 4) / 2**20
-        if estimated_mib > args.ease_memory_mib:
-            raise ValueError(f"мало памяти для EASE: нужно {estimated_mib:.1f} МБ")
+        keep = np.lexsort((np.arange(len(counts)), -counts))[:1250]
         if len(keep) < 2:
-            return sparse.csr_matrix(Q.shape), None, perf_counter() - start, 0.0
+            return sparse.csr_matrix(Q.shape), None
         x = binary[:, keep]
         gram = (x.T @ x).toarray()
-        inv = np.linalg.inv(gram + args.ease_l2 * np.eye(len(keep), dtype=np.float32))
+        inv = np.linalg.inv(gram + 120 * np.eye(len(keep), dtype=np.float32))
         weights = -inv @ np.diag(1.0 / np.diag(inv))
         np.fill_diagonal(weights, 0)
-        fit = perf_counter() - start
-        return Q[:, keep] @ sparse.csr_matrix(weights.astype(float)), keep, fit, perf_counter() - start - fit
+        return Q[:, keep] @ sparse.csr_matrix(weights.astype(float)), keep
     matrix = sparse.csr_matrix(matrix)
     matrix.setdiag(0)
     matrix.eliminate_zeros()
-    fit = perf_counter() - start
     scores = Q @ matrix
-    return scores, None, fit, perf_counter() - start - fit
+    return scores, None
 
 
 def rows_for_group(scores, keep, items, q, contacts, name, limit):
@@ -173,62 +159,31 @@ def rows_for_group(scores, keep, items, q, contacts, name, limit):
     })
 
 
-def run(args):
-    started = perf_counter()
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    scratch = args.out.parent / f'.retrieval-scratch-{args.hours}-{args.out.stem}'
-    scratch.mkdir(exist_ok=True)
-    with duckdb.connect() as db:
-        db.execute(f'SET threads={args.threads}')
-        db.execute('SET enable_progress_bar=false')
-        db.execute('SET memory_limit=?', [args.memory])
-        db.execute('SET max_temp_directory_size=?', [args.disk])
-        db.execute('SET temp_directory=?', [str(scratch.resolve())])
-        q_all, contacts = load_slice(db, args)
-        groups = q_all.groupby(['microcat_id', 'region_id'], sort=False)
-        db.execute('''CREATE TEMP TABLE candidates (
-            request_id BIGINT, item_id BIGINT, source VARCHAR, score FLOAT, source_rank INTEGER
-        )''')
-        print(json.dumps({'hours': args.hours, 'load_sec': round(perf_counter()-started, 3),
-                          'groups': groups.ngroups, 'requests': len(q_all)}), flush=True)
-        totals = {model: {'fit_sec': 0.0, 'score_sec': 0.0, 'rows': 0, 'groups': 0} for model in DEFAULT_MODELS}
-        for g, ((microcat, region), q) in enumerate(groups, 1):
-            E = db.execute('''
+def retrieve(data, root, hour):
+    with TemporaryDirectory(dir=root) as tmp, duckdb.connect() as db:
+        db.execute("SET threads=2; SET memory_limit='2GB'; SET max_temp_directory_size='2GB'")
+        db.execute("SET temp_directory=?", [tmp])
+        requests, contacts = load_slice(db, data, root, hour)
+        db.execute("""
+            CREATE TEMP TABLE candidates (
+                request_id BIGINT, item_id BIGINT, source VARCHAR, score FLOAT, source_rank INTEGER
+            )
+        """)
+        groups = requests.groupby(["microcat_id", "region_id"], sort=False)
+        for (category, region), group in groups:
+            events = db.execute("""
                 SELECT user_id, item_id, strength, age_hours FROM interactions
                 WHERE microcat_id=? AND region_id=?
-            ''', [int(microcat), int(region)]).df()
-            if not len(E) or E.item_id.nunique() < 3:
+            """, [int(category), int(region)]).df()
+            if events.item_id.nunique() < 3:
                 continue
-            R, binary, Q, items, user_rows = encode_group(E, q)
+            R, binary, Q, items, users = encode_group(events, group)
             for name in DEFAULT_MODELS:
-                scores, selected, fit, infer = fit_scores(name, args, R, binary, Q, user_rows)
-                rank_started = perf_counter()
-                rows = rows_for_group(scores, selected, items, q, contacts, name, args.top)
+                scores, selected = fit_scores(name, R, binary, Q, users)
+                rows = rows_for_group(scores, selected, items, group, contacts, name, 80)
                 if rows is not None:
-                    db.register('candidate_rows', rows)
-                    db.execute('INSERT INTO candidates SELECT * FROM candidate_rows')
-                    db.unregister('candidate_rows')
-                    totals[name]['rows'] += len(rows)
-                totals[name]['fit_sec'] += fit
-                totals[name]['score_sec'] += infer + perf_counter() - rank_started
-                totals[name]['groups'] += 1
-                del scores, rows
-            if g == 1 or g % 20 == 0 or g == groups.ngroups:
-                print(json.dumps({'hours': args.hours, 'group': g, 'groups': groups.ngroups,
-                                  'wall_sec': round(perf_counter()-started, 3)}), flush=True)
-                gc.collect()
-        staged = args.out.with_suffix('.tmp.parquet')
-        db.execute('COPY candidates TO ? (FORMAT PARQUET, COMPRESSION ZSTD)', [str(staged)])
-        staged.replace(args.out)
-        print(json.dumps({'hours': args.hours, 'wall_sec': round(perf_counter()-started, 3),
-                          'models': totals, 'out': str(args.out)}), flush=True)
-    scratch.rmdir()
-
-
-def retrieve(data, root, hour):
-    args = argparse.Namespace(data=data, hours=hour, requests=root / f"requests_{hour}.parquet",
-        contacts=root / f"contacts_{hour}.parquet", out=root / f"retrieval_{hour}.parquet",
-        threads=2, memory="2GB", disk="2GB", lookback=168, top=80, neighbors=120,
-        bm25_k1=1.2, bm25_b=.75, graph_alpha=.65, graph_beta=.35,
-        ease_limit=1250, ease_memory_mib=128, ease_l2=120)
-    run(args)
+                    db.register("candidate_rows", rows)
+                    db.execute("INSERT INTO candidates SELECT * FROM candidate_rows")
+                    db.unregister("candidate_rows")
+        path = root / f"retrieval_{hour}.parquet"
+        db.execute("COPY candidates TO ? (FORMAT PARQUET, COMPRESSION ZSTD)", [str(path)])

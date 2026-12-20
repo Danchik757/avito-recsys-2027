@@ -349,7 +349,10 @@ def rank_batch(db, limit):
         slot += POPULAR_LIMIT
 
 
-def prepare_batches(db):
+def prepare_batches(db, cutoff):
+    prepare_candidates(db, cutoff)
+    prepare_fallback(db)
+    prepare_item_context(db, cutoff)
     db.execute("""
         CREATE TEMP TABLE ordered_requests AS
         SELECT *, row_number() OVER (ORDER BY request_id) AS row_id FROM active_requests
@@ -384,13 +387,8 @@ def prepare_labels(db, cutoff):
         WHERE m.item_id <> r.anchor_item_id
     """, [cutoff, cutoff + 24 * HOUR])
     db.execute("""
-        CREATE TEMP TABLE label_counts AS
-        SELECT request_id, count(*) AS n FROM labels GROUP BY request_id
-    """)
-    # запросы без меток дают ноль
-    db.execute("""
         CREATE TEMP VIEW active_requests AS
-        SELECT r.* FROM requests r SEMI JOIN label_counts USING (request_id)
+        SELECT r.* FROM requests r SEMI JOIN labels USING (request_id)
     """)
 
 

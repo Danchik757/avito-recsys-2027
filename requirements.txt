@@ -7,3 +7,4 @@ pandas==3.1.2
 lightgbm==4.7.0
 similaripy==0.7.0
 scikit-learn==1.6.1
+catboost==1.2.10

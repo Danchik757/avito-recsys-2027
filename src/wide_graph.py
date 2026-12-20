@@ -105,23 +105,10 @@ def build(db, cutoff):
 
 def build_neighbors(db, cutoff, start):
     db.execute("CREATE TEMP TABLE wide_destinations AS SELECT DISTINCT item_id FROM wide_edges")
-    if cutoff == 0:
-        db.execute("""
-            CREATE TEMP TABLE wide_items AS
-            SELECT item_id, microcat_id, region_id FROM catalog SEMI JOIN wide_destinations USING (item_id)
-        """)
-    else:
-        db.execute("""
-            CREATE TEMP TABLE wide_items AS
-            WITH metadata AS (
-                SELECT item_id, arg_max(struct_pack(mc := microcat_id, rg := region_id),
-                                struct_pack(t := event_time_offset_us, mc := microcat_id,
-                                            rg := region_id, loc := location_id)) AS meta
-                FROM history SEMI JOIN wide_destinations USING (item_id)
-                WHERE event_time_offset_us <= $1 GROUP BY item_id
-            )
-            SELECT item_id, meta.mc AS microcat_id, meta.rg AS region_id FROM metadata
-        """, [cutoff])
+    db.execute("""
+        CREATE TEMP TABLE wide_items AS
+        SELECT item_id, microcat_id, region_id FROM items SEMI JOIN wide_destinations USING (item_id)
+    """)
     sums = ", ".join(f"sum({mode}) AS {mode}" for mode in PAIR_MODES)
     columns = ", ".join(PAIR_MODES)
     db.execute(f"""

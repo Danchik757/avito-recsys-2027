@@ -7,8 +7,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from main import write_parquet
-from main import HOUR, connect
+from main import HOUR, connect, write_parquet
 
 
 FACTORS = 64
@@ -63,23 +62,10 @@ def prepare_category(db, category, cutoff):
                sum(CASE event_type WHEN 'first_text_message' THEN 10 WHEN 'favorite' THEN 5 ELSE 1 END)::FLOAT AS weight
         FROM events GROUP BY user_id, item_id
     """)
-    if cutoff == 0:
-        db.execute("""
-            CREATE OR REPLACE TEMP TABLE current_items AS
-            SELECT item_id, region_id FROM catalog WHERE microcat_id = $1
-        """, [category])
-    else:
-        db.execute("""
-            CREATE OR REPLACE TEMP TABLE current_items AS
-            WITH item_ids AS (SELECT DISTINCT item_id FROM interactions), metadata AS (
-                SELECT item_id, arg_max(struct_pack(mc := microcat_id, rg := region_id),
-                                struct_pack(t := event_time_offset_us, mc := microcat_id,
-                                            rg := region_id, loc := location_id)) AS meta
-                FROM history SEMI JOIN item_ids USING (item_id)
-                WHERE event_time_offset_us <= $1 GROUP BY item_id
-            )
-            SELECT item_id, meta.rg AS region_id FROM metadata WHERE meta.mc = $2
-        """, [cutoff, category])
+    db.execute("""
+        CREATE OR REPLACE TEMP TABLE current_items AS
+        SELECT item_id, region_id FROM items WHERE microcat_id = $1
+    """, [category])
 
 
 def fit_als(db):
@@ -319,11 +305,14 @@ def run(hours, data_dir, output_dir):
         with connect(data_dir, stage / "scratch") as db:
             db.execute("SET memory_limit = '1536MB'")
             db.execute("SET preserve_insertion_order = false")
-            for name in ("requests", "contacts", "wider"):
+            for name in ("items", "requests", "contacts", "wider"):
                 db.read_parquet(str(output_dir / f"{name}_{hours}.parquet")).create_view(name)
             db.execute("CREATE TABLE latent_scores(request_id BIGINT,item_id BIGINT,als_score FLOAT,i2v_score FLOAT)")
             select_categories(db, cutoff)
-            categories = db.execute("SELECT * FROM categories ORDER BY events DESC, microcat_id").fetchall()
+            categories = db.execute("""
+                SELECT * FROM categories SEMI JOIN requests USING (microcat_id)
+                ORDER BY events DESC, microcat_id
+            """).fetchall()
             for category, events in categories:
                 print(f"Микрокатегория {category} · {events:,} событий", flush=True)
                 prepare_category(db, category, cutoff)

@@ -24,12 +24,12 @@ def predict(root, models):
     return result
 
 
-def save(predictions, out, data=Path("public_dataset")):
+def save(predictions, out, folder=MODELS, data=Path("public_dataset")):
     ids = set(duckdb.read_parquet(str(data / "requests.parquet")).df().request_id)
     if not predictions.keys() <= ids:
         raise ValueError("лишние запросы")
     out.mkdir(exist_ok=True, parents=True)
-    with (gzip.open(MODELS / "catboost.csv.gz", "rt") as base,
+    with (gzip.open(folder / "catboost.csv.gz", "rt") as base,
           (out / "answer.csv").open("w", newline="") as small,
           (out / "answer_extra.csv").open("w", newline="") as extra):
         reader = csv.reader(base)
@@ -49,4 +49,4 @@ def save(predictions, out, data=Path("public_dataset")):
 
 if __name__ == "__main__":
     folder = Path(sys.argv[1]) if len(sys.argv) > 1 else MODELS
-    save(predict(WORK, load_models(folder)), Path("output"))
+    save(predict(WORK, load_models(folder)), Path("output"), folder)

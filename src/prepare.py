@@ -42,14 +42,11 @@ def requests(db, data, root, hour):
 
 def candidates(db, root, hour, tmp):
     cutoff = hour * HOUR
-    main.prepare_candidates(db, cutoff)
-    main.prepare_fallback(db)
-    main.prepare_item_context(db, cutoff)
+    total = main.prepare_batches(db, cutoff)
     write_parquet(db, "FROM items SEMI JOIN request_groups USING (microcat_id,region_id)",
                   root / f"items_{hour}.parquet")
     enrich.prepare_features(db, cutoff, export=True)
     prepare_graph(db, cutoff)
-    total = main.prepare_batches(db)
     if not total:
         raise ValueError(f"нет запросов за {hour} ч")
     for start in range(0, total, main.BATCH_SIZE):
@@ -79,7 +76,7 @@ def prepare(hour, data=Path("public_dataset"), root=Path("work")):
     retrieval.retrieve(data, root, hour)
     wide.run(hour, data, root)
     latent.run(hour, data, root)
-    with main.connect(data, root / "scratch") as db:
+    with main.connect(data, root / f"scratch_{hour}") as db:
         candidate_pool.expand(db, root, hour)
 
 

@@ -19,29 +19,34 @@
 | Подбор | 6 112 | 0,1915 | 0,4532 |
 | Контроль | 1 260 | 0,2154 | 0,4892 |
 
-[Обучение](src/train.py) · [Сравнение моделей](experiment.ipynb)
+[CatBoost](src/base.py) · [LightGBM](src/train.py) · [Сравнение моделей](experiment.ipynb)
 
 ## Запуск
 
-Python 3.13 и компилятор C++17. Распакуйте [данные](https://disk.yandex.ru/d/YHEYBQ3mEMhQwg/public_dataset.zip) в `public_dataset/`.
+Распакуйте [данные](https://disk.yandex.ru/d/YHEYBQ3mEMhQwg/public_dataset.zip) в `public_dataset/`. Нужны Python 3.12 или 3.13 и компилятор C++17 для Item2Vec. Команды запускаются из корня проекта.
 
 ```bash
 python -m pip install -r requirements.txt
-python src/prepare.py 0
-python src/predict.py
-```
-
-Команды используют готовые веса. Оба CSV появятся в `output/`. При пересчёте порядок объявлений может немного отличаться.
-
-<details>
-<summary>Как обучить LightGBM заново</summary>
-
-```bash
-python src/prepare.py -216 -192 -168 -144 -60
+python src/base.py
+python src/prepare.py -216 -192 -168 -144 -60 0
 python src/train.py
 python src/predict.py work/models
+python src/audit.py output
 ```
 
-Для последней команды нужен подготовленный срез 0. Базовые прогнозы CatBoost хранятся в `models/catboost.csv.gz`.
+CatBoost учится на срезе −72 ч. Для каждого запроса берём до 100 кандидатов и 16 признаков. Для LightGBM используем −216 и −192 ч, подбираем параметры на −168 и −144 ч, проверяем на −60 ч. Срез 0 нужен для итогового прогноза.
+
+Новые модели и базовая выдача сохраняются в `work/models/`. Оба CSV появятся в `output/`. Проверка сравнивает их с ответами в корне и проверяет допустимость рекомендаций.
+
+В корне лежит пара из исходного запуска с оценкой 0,17091. Два полных пересчёта на vg-iai дали одинаковые CSV между собой. У переобученной смеси NDCG@10 на срезе −60 ч составил 0,2162. С исходным экспортом разошлись 8 583 строки в каждом файле. Пересчитанная базовая выдача CatBoost совпала побайтно. При сборке с исходными прогнозами LightGBM оба итоговых CSV тоже совпали побайтно.
+
+<details>
+<summary>Запуск с исходными весами LightGBM и готовой выдачей CatBoost</summary>
+
+```bash
+python src/prepare.py 0
+python src/predict.py
+python src/audit.py output
+```
 
 </details>
