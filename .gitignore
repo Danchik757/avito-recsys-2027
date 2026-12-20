@@ -19,3 +19,6 @@
 __pycache__/
 *.pyc
 !/ensemble/requirements.txt
+!/images/
+/images/*
+!/images/cover.png
