@@ -10,7 +10,7 @@ from time import perf_counter
 
 import duckdb
 
-from prepare_cached import MICROCATEGORIES
+from categories import MICROCATEGORIES
 
 
 COLUMNS = ("request_id", "item_ids")
@@ -171,7 +171,7 @@ def production_inputs(args, family):
 
 def prediction_slice(db, config, qkeys, start, end, cache=None):
     import numpy as np
-    from rank_experiment import Slice, prediction
+    from ranker import Slice, prediction
 
     inputs, features, max_position, model = config
     cache_key = tuple(inputs), tuple(features), max_position
@@ -208,10 +208,10 @@ def prediction_slice(db, config, qkeys, start, end, cache=None):
 
 def score(args):
     import numpy as np
-    import rank_experiment
-    from ensemble_experiment import apply_blend, build_union
+    import ranker
+    from blend import apply_blend, build_union
 
-    rank_experiment.THREADS = args.threads
+    ranker.THREADS = args.threads
     args.out.mkdir(parents=True, exist_ok=True)
     started = perf_counter()
     run = json.loads((args.run / "run.json").read_text())
@@ -223,8 +223,8 @@ def score(args):
         member = json.loads((directory / "run.json").read_text())
         family, kind, features, k = (member[name] for name in ("family", "kind", "features", "k"))
         inputs = production_inputs(args, family)
-        model = None if kind == "retrieval" else rank_experiment.load_model(
-            rank_experiment.get_model_path(directory, kind), kind
+        model = None if kind == "retrieval" else ranker.load_model(
+            ranker.get_model_path(directory, kind), kind
         )
         configs.append((inputs, features, k, model))
     if blend and args.features_path and len({json.loads((d / "run.json").read_text())["family"] for d in directories}) > 1:

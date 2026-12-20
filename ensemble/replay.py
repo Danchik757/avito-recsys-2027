@@ -10,7 +10,7 @@ import duckdb
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = ("request_id", "item_ids")
-INPUT = Path(__file__).with_name("scored_augmented-optuna__augmented-lgb200-full.csv")
+INPUT = Path(__file__).with_name("predictions.csv")
 FALLBACK = "51f010b:answer_extra.csv"
 FALLBACK_SHA = "21d0836a09558f66989be679416350bddeddda459c1e848d1fe177e95636f23e"
 INPUT_SHA = "ef03012e93cc3ca94874ba185d019132dd583d609c62d2c9896d5955b3f1634c"

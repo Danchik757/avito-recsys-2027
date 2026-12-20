@@ -6,8 +6,8 @@ from pathlib import Path
 
 import duckdb
 
-from prepare_cached import MICROCATEGORIES
-from server_export import parquet
+from categories import MICROCATEGORIES
+from export import parquet
 
 
 def run(args):
@@ -30,7 +30,7 @@ def run(args):
         parquet(db, "SELECT c.* FROM read_parquet(?) c SEMI JOIN test_cohort USING (user_id)",
                 args.out / "contacts_0.parquet", (str(args.cached / "contacts_0.parquet"),))
         parquet(db, "SELECT NULL::BIGINT request_id, NULL::BIGINT item_id WHERE false", args.out / "labels_0.parquet")
-    sys.path.insert(0, str(args.reference_code.resolve()))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     import main
 
     base_connect = main.connect
@@ -52,7 +52,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("data", "cached", "reference-code", "out"):
+    for flag in ("data", "cached", "out"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
     parser.add_argument("--threads", type=int, default=4)
     run(parser.parse_args())

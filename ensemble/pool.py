@@ -6,7 +6,7 @@ from pathlib import Path
 
 import duckdb
 
-from server_export import parquet
+from export import parquet
 
 
 def run(args):

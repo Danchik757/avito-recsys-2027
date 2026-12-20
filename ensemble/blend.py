@@ -1,6 +1,6 @@
 import numpy as np
 
-from rank_experiment import Slice
+from ranker import Slice
 
 
 def position_from_order(query, order, size):

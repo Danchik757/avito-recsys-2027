@@ -10,7 +10,7 @@ from enrich import enriched_query, prepare_features
 from main import (HOUR, connect, prepare_candidates, prepare_contacts, prepare_fallback,
                   prepare_item_context, prepare_snapshot, rank_batch)
 from retrieve_new import merge_batch, prepare_graph, retrieve_batch
-from server_export import parquet as write_parquet
+from export import parquet as write_parquet
 
 GRAPH_POOLS = ("alt_rich",)
 

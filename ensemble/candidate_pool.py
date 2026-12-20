@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from time import perf_counter, sleep
 
-from prepare_cached import MICROCATEGORIES
+from categories import MICROCATEGORIES
 
 HOUR = 3_600_000_000
 
