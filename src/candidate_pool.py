@@ -1,26 +1,8 @@
-from export import parquet
+import enrich
+from main import HOUR, write_parquet
 
-HOUR = 3_600_000_000
 RETRIEVAL_SOURCES = ("bm25", "tfidf", "cosine", "userknn", "rp3beta", "p3alpha", "ease")
 LEGACY_WEIGHT = 1.4
-
-
-def load_inputs(db, out):
-    import main
-
-    for name in ("requests", "baseline"):
-        db.read_parquet(str(out / f"{name}_0.parquet")).create_view(name)
-    db.execute("""
-        CREATE TEMP TABLE request_groups AS SELECT DISTINCT microcat_id,region_id FROM requests;
-        CREATE TEMP VIEW active_requests AS SELECT * FROM requests;
-        CREATE TEMP VIEW items AS SELECT item_id,microcat_id,region_id,location_id
-        FROM catalog SEMI JOIN request_groups USING (microcat_id,region_id)
-    """)
-    main.prepare_contacts(db, 0)
-    db.execute("""
-        CREATE TEMP TABLE retrieval_sources AS
-        SELECT request_id,item_id,source,score,source_rank FROM read_parquet(?)
-    """, [str(out / "retrieval_0.parquet")])
 
 
 def prepare_support(db, cutoff):
@@ -239,16 +221,29 @@ def assemble_pool(db, legacy_path):
     """)
 
 
-def expand(db, out, legacy_path):
-    import enrich
-
-    load_inputs(db, out)
-    prepare_support(db, 0)
-    assemble_pool(db, legacy_path)
+def expand(db, root, hour):
+    cutoff = hour * HOUR
+    for name in ("requests", "baseline", "contacts", "items"):
+        db.read_parquet(str(root / f"{name}_{hour}.parquet")).create_view(name)
+    db.execute("""
+        CREATE TEMP VIEW active_requests AS SELECT * FROM requests;
+        CREATE TEMP TABLE request_groups AS SELECT DISTINCT microcat_id,region_id FROM requests
+    """)
+    db.execute("""
+        CREATE TEMP TABLE retrieval_sources AS
+        SELECT request_id,item_id,source,score,source_rank FROM read_parquet(?)
+    """, [str(root / f"retrieval_{hour}.parquet")])
+    prepare_support(db, cutoff)
+    assemble_pool(db, root / f"wider_{hour}.parquet")
     if not db.execute("SELECT 1 FROM graph_sources WHERE source <> 'legacy_wide' LIMIT 1").fetchone():
         raise ValueError("нет кандидатов")
-
-    enrich.prepare_features(db, 0)
-    query = enrich.enriched_query()
-    parquet(db, f"SELECT * FROM ({query}) ORDER BY request_id,position",
-            out / "expanded_legacy_0.parquet", (0, HOUR))
+    enrich.prepare_features(db, cutoff)
+    ref = root / f"wider_latent_{hour}.parquet"
+    columns = db.read_parquet(str(ref)).columns
+    extra = ", ".join(f'l."{c}" AS "ref_{c}"' for c in columns
+                      if not c.endswith("_id") and c not in {"target", "n", "label"})
+    write_parquet(db, f"""
+        SELECT e.*, {extra}
+        FROM ({enrich.enriched_query()}) e LEFT JOIN read_parquet($3) l USING (request_id,item_id)
+        ORDER BY e.request_id,e.position
+    """, root / f"augmented_{hour}.parquet", (cutoff, HOUR, str(ref)))

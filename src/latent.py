@@ -1,4 +1,3 @@
-import argparse
 import ctypes
 import platform
 import subprocess
@@ -8,7 +7,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from collect import write_parquet
+from main import write_parquet
 from main import HOUR, connect
 
 
@@ -228,18 +227,6 @@ def positions(ids, values):
     return slots, ids[slots] == values
 
 
-def top100(ids, scores, allowed):
-    if scores is None:
-        return np.empty(0, dtype=ids.dtype)
-    valid = np.flatnonzero(allowed & np.isfinite(scores))
-    if len(valid) > 100:
-        threshold = np.partition(scores[valid], -100)[-100]
-        above = valid[scores[valid] > threshold]
-        tied = valid[scores[valid] == threshold]
-        valid = np.r_[above, tied[:100 - len(above)]]
-    return ids[valid[np.lexsort((ids[valid], -scores[valid]))]]
-
-
 def append_rows(db, table, rows):
     if rows:
         import pandas as pd
@@ -257,7 +244,7 @@ def score_category(db, category, als, vectors):
     interests = profiles(db, category, vectors)
     regions = db.execute("SELECT DISTINCT region_id FROM requests WHERE microcat_id = ? ORDER BY region_id",
                          [category]).fetchall()
-    scores_out, hits_out = [], []
+    scores_out = []
     for (region,) in regions:
         if region is None:
             continue
@@ -310,8 +297,6 @@ def score_category(db, category, als, vectors):
                     if vectors is not None and user in interests:
                         i2v_scores = i2v_matrix @ interests[user]
                         i2v_scores[~i2v_valid] = np.nan
-                    for name, scores in (("als", als_scores), ("i2v", i2v_scores)):
-                        hits_out.extend((rid, int(item), name) for item in top100(ids, scores, allowed))
                     wider_items = wider_by_request.get(rid, ())
                     if wider_items:
                         wider_idx, known = positions(ids, wider_items)
@@ -324,46 +309,10 @@ def score_category(db, category, als, vectors):
                                 scores_out.append((rid, item, a, v))
                     if len(scores_out) >= 10000:
                         append_rows(db, "latent_scores", scores_out)
-                    if len(hits_out) >= 10000:
-                        append_rows(db, "latent_hits", hits_out)
     append_rows(db, "latent_scores", scores_out)
-    append_rows(db, "latent_hits", hits_out)
 
 
-def diagnostics(db, labels_path):
-    db.read_parquet(str(labels_path)).create_view("labels")
-    rows = db.execute("""
-        WITH selected_labels AS (
-            SELECT l.* FROM labels l JOIN requests r USING (request_id)
-            SEMI JOIN categories c USING (microcat_id)
-        ), coverage AS (
-            SELECT l.request_id, l.item_id, min(w.position) AS wider_position
-            FROM selected_labels l LEFT JOIN wider w USING (request_id, item_id)
-            GROUP BY l.request_id, l.item_id
-        ), flags AS (
-            SELECT c.*, count(h.source) FILTER (WHERE h.source = 'als') > 0 AS als,
-                   count(h.source) FILTER (WHERE h.source = 'i2v') > 0 AS i2v
-            FROM coverage c LEFT JOIN latent_hits h USING (request_id, item_id)
-            GROUP BY ALL
-        ), per_request AS (
-            SELECT mode, request_id, count(*) AS n, count(*) FILTER (WHERE hit) AS hits,
-                   count(*) FILTER (WHERE hit AND coalesce(wider_position > 100, true)) AS new100,
-                   count(*) FILTER (WHERE hit AND coalesce(wider_position > 500, true)) AS new500
-            FROM flags CROSS JOIN LATERAL
-                (VALUES ('als', als), ('i2v', i2v), ('union', als OR i2v),
-                        ('wider100', wider_position <= 100), ('wider500', wider_position <= 500)) AS modes(mode, hit)
-            GROUP BY mode, request_id
-        )
-        SELECT mode, count(*), avg(hits / n), avg((hits > 0)::INT), sum(new100), sum(new500)
-        FROM per_request GROUP BY mode ORDER BY mode
-    """).fetchall()
-    print("Источник · запросы · Recall · Hit · новые вне wider@100 / wider@500")
-    for mode, count, recall, hit, new100, new500 in rows:
-        novel = f" · {new100:,} / {new500:,}" if mode in ("als", "i2v", "union") else ""
-        print(f"{mode} · {count:,} · {recall:.6f} · {hit:.6f}{novel}", flush=True)
-
-
-def run(hours, data_dir, output_dir, join_wider):
+def run(hours, data_dir, output_dir):
     cutoff = hours * HOUR
     with TemporaryDirectory(dir=output_dir) as temporary:
         stage = Path(temporary)
@@ -373,7 +322,6 @@ def run(hours, data_dir, output_dir, join_wider):
             for name in ("requests", "contacts", "wider"):
                 db.read_parquet(str(output_dir / f"{name}_{hours}.parquet")).create_view(name)
             db.execute("CREATE TABLE latent_scores(request_id BIGINT,item_id BIGINT,als_score FLOAT,i2v_score FLOAT)")
-            db.execute("CREATE TABLE latent_hits(request_id BIGINT,item_id BIGINT,source VARCHAR)")
             select_categories(db, cutoff)
             categories = db.execute("SELECT * FROM categories ORDER BY events DESC, microcat_id").fetchall()
             for category, events in categories:
@@ -383,36 +331,10 @@ def run(hours, data_dir, output_dir, join_wider):
                 vectors = fit_i2v(db)
                 score_category(db, category, als, vectors)
                 del als, vectors
-            labels_path = output_dir / f"labels_{hours}.parquet"
-            if labels_path.is_file():
-                diagnostics(db, labels_path)
-            features = stage / f"latent_{hours}.parquet"
+            joined = stage / f"wider_latent_{hours}.parquet"
             write_parquet(db, """
-                SELECT w.request_id, w.item_id, s.als_score, s.i2v_score
-                FROM wider w JOIN requests r USING (request_id)
-                SEMI JOIN categories c USING (microcat_id)
-                LEFT JOIN latent_scores s USING (request_id, item_id)
-                ORDER BY request_id, item_id
-            """, features)
-            if join_wider:
-                joined = stage / f"wider_latent_{hours}.parquet"
-                write_parquet(db, """
-                    SELECT w.*, s.als_score, s.i2v_score
-                    FROM wider w LEFT JOIN latent_scores s USING (request_id, item_id)
-                    ORDER BY request_id, position
-                """, joined)
-        features.replace(output_dir / features.name)
-        if join_wider:
-            joined.replace(output_dir / joined.name)
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Пилот ALS и Item2Vec на трёх активных микрокатегориях")
-    parser.add_argument("--hours", required=True, type=int)
-    parser.add_argument("--data-dir", type=Path, default=Path("../public_dataset"))
-    parser.add_argument("--output-dir", type=Path, default=Path("."))
-    parser.add_argument("--join-wider", action="store_true")
-    args = parser.parse_args()
-    if args.hours > 0:
-        parser.error("--hours должен быть не больше 0")
-    run(args.hours, args.data_dir, args.output_dir, args.join_wider)
+                SELECT w.*, s.als_score, s.i2v_score
+                FROM wider w LEFT JOIN latent_scores s USING (request_id, item_id)
+                ORDER BY request_id, position
+            """, joined)
+        joined.replace(output_dir / joined.name)

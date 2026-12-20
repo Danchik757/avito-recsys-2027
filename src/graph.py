@@ -1,4 +1,4 @@
-from main import CONTEXT_FEATURES, FEATURES, HOUR, connect
+from main import CONTEXT_FEATURES, FEATURES, HOUR
 
 
 EXTRA = ("old_rank", "graph_rank", "graph_score", "graph_users", "graph_seeds", "rrf_score")

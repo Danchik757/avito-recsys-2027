@@ -13,9 +13,6 @@ from scipy import sparse
 
 HOUR = 3_600_000_000
 DEFAULT_MODELS = ('bm25', 'tfidf', 'cosine', 'userknn', 'rp3beta', 'p3alpha', 'ease')
-BM25_VARIANTS = {'bm25_low': (0.8, 0.3), 'bm25_high': (1.8, 0.9)}
-GRAPH_VARIANTS = {'rp3beta_light': (0.5, 0.15), 'rp3beta_strong': (0.8, 0.65)}
-ALL_MODELS = (*DEFAULT_MODELS, 'bpr', 'lmf', *BM25_VARIANTS, *GRAPH_VARIANTS)
 
 
 def load_slice(db, args):
@@ -44,17 +41,7 @@ def load_slice(db, args):
         ) <= 100
         ORDER BY microcat_id, region_id, user_id, item_id
     ''', [cutoff - args.lookback * HOUR, cutoff, HOUR])
-    if args.contacts is not None:
-        contacts = db.execute('''
-            SELECT DISTINCT user_id,item_id FROM read_parquet(?)
-            SEMI JOIN (SELECT DISTINCT user_id FROM requests) USING (user_id)
-        ''', [str(args.contacts)]).df()
-    else:
-        contacts = db.execute('''
-            SELECT DISTINCT user_id, item_id FROM history
-            SEMI JOIN (SELECT DISTINCT user_id FROM requests) USING (user_id)
-            WHERE event_type='first_text_message' AND event_time_offset_us <= ?
-        ''', [cutoff]).df()
+    contacts = db.read_parquet(str(args.contacts)).df()
     return requests, contacts.groupby('user_id', sort=False).item_id.agg(set).to_dict()
 
 
@@ -93,10 +80,10 @@ def encode_group(events, q):
 def fit_scores(name, args, R, binary, Q, user_rows):
     start = perf_counter()
     k = min(args.neighbors + 1, R.shape[1])
-    if name in ('bm25', 'tfidf', 'cosine', *BM25_VARIANTS):
+    if name in ('bm25', 'tfidf', 'cosine'):
         from implicit.nearest_neighbours import BM25Recommender, CosineRecommender, TFIDFRecommender
-        if name == 'bm25' or name in BM25_VARIANTS:
-            k1, b = BM25_VARIANTS.get(name, (args.bm25_k1, args.bm25_b))
+        if name == 'bm25':
+            k1, b = args.bm25_k1, args.bm25_b
             model = BM25Recommender(K=k, K1=k1, B=b, num_threads=args.threads)
         elif name == 'tfidf':
             model = TFIDFRecommender(K=k, num_threads=args.threads)
@@ -104,7 +91,7 @@ def fit_scores(name, args, R, binary, Q, user_rows):
             model = CosineRecommender(K=k, num_threads=args.threads)
         model.fit(R, show_progress=False)
         matrix = model.similarity
-    elif name in ('rp3beta', 'p3alpha', 'userknn', *GRAPH_VARIANTS):
+    elif name in ('rp3beta', 'p3alpha', 'userknn'):
         import similaripy as sim
         opts = dict(verbose=False, format_output='csr', num_threads=args.threads)
         if name == 'userknn':
@@ -122,13 +109,12 @@ def fit_scores(name, args, R, binary, Q, user_rows):
         opts['target_rows'] = np.unique(Q.indices)
         if not len(opts['target_rows']):
             return sparse.csr_matrix(Q.shape), None, perf_counter() - start, 0.0
-        if name == 'rp3beta' or name in GRAPH_VARIANTS:
-            alpha, beta = GRAPH_VARIANTS.get(name, (args.graph_alpha, args.graph_beta))
+        if name == 'rp3beta':
+            alpha, beta = args.graph_alpha, args.graph_beta
             matrix = sim.rp3beta(binary.T.tocsr(), alpha=alpha, beta=beta, k=k, **opts)
         else:
             matrix = sim.p3alpha(binary.T.tocsr(), alpha=args.graph_alpha, k=k, **opts)
     elif name == 'ease':
-        from recpack.algorithms import EASE
         counts = np.asarray(binary.sum(axis=0)).ravel()
         keep = np.lexsort((np.arange(len(counts)), -counts))[:args.ease_limit]
         # память на шесть массивов и разреженную матрицу
@@ -137,23 +123,13 @@ def fit_scores(name, args, R, binary, Q, user_rows):
             raise ValueError(f"мало памяти для EASE: нужно {estimated_mib:.1f} МБ")
         if len(keep) < 2:
             return sparse.csr_matrix(Q.shape), None, perf_counter() - start, 0.0
-        model = EASE(l2=args.ease_l2)
-        model.fit(binary[:, keep])
+        x = binary[:, keep]
+        gram = (x.T @ x).toarray()
+        inv = np.linalg.inv(gram + args.ease_l2 * np.eye(len(keep), dtype=np.float32))
+        weights = -inv @ np.diag(1.0 / np.diag(inv))
+        np.fill_diagonal(weights, 0)
         fit = perf_counter() - start
-        return Q[:, keep] @ model.similarity_matrix_, keep, fit, perf_counter() - start - fit
-    else:
-        from implicit.bpr import BayesianPersonalizedRanking
-        from implicit.lmf import LogisticMatrixFactorization
-        settings = dict(factors=32, iterations=args.mf_iterations, num_threads=args.threads, random_state=41)
-        if name == 'bpr':
-            model = BayesianPersonalizedRanking(**settings, use_gpu=False)
-        else:
-            model = LogisticMatrixFactorization(**settings)
-        model.fit(R, show_progress=False)
-        fit = perf_counter() - start
-        mask = user_rows >= 0
-        rows = np.flatnonzero(mask)
-        return (model, rows, user_rows[mask]), None, fit, 0.0
+        return Q[:, keep] @ sparse.csr_matrix(weights.astype(float)), keep, fit, perf_counter() - start - fit
     matrix = sparse.csr_matrix(matrix)
     matrix.setdiag(0)
     matrix.eliminate_zeros()
@@ -167,22 +143,14 @@ def rows_for_group(scores, keep, items, q, contacts, name, limit):
     q_ids = q.request_id.to_numpy()
     q_users = q.user_id.to_numpy()
     q_anchors = q.anchor_item_id.to_numpy()
-    if isinstance(scores, tuple):
-        model, valid_rows, model_users = scores
-        def predictions():
-            for i, user in zip(valid_rows, model_users):
-                yield i, local_items, model.item_factors @ model.user_factors[user]
-    else:
-        scores = sparse.csr_matrix(scores)
-        def predictions():
-            for i, (start, end) in enumerate(zip(scores.indptr[:-1], scores.indptr[1:])):
-                yield i, local_items[scores.indices[start:end]], scores.data[start:end]
+    scores = sparse.csr_matrix(scores)
+    def predictions():
+        for i, (start, end) in enumerate(zip(scores.indptr[:-1], scores.indptr[1:])):
+            yield i, local_items[scores.indices[start:end]], scores.data[start:end]
     request_chunks, item_chunks, score_chunks, rank_chunks = [], [], [], []
-    allowed_nonpositive = name in ('bpr', 'lmf')
     for i, ids, values in predictions():
         valid = np.isfinite(values) & (ids != q_anchors[i])
-        if not allowed_nonpositive:
-            valid &= values > 0
+        valid &= values > 0
         banned = contacts.get(q_users[i])
         if banned:
             valid &= ~np.isin(ids, list(banned))
@@ -223,7 +191,7 @@ def run(args):
         )''')
         print(json.dumps({'hours': args.hours, 'load_sec': round(perf_counter()-started, 3),
                           'groups': groups.ngroups, 'requests': len(q_all)}), flush=True)
-        totals = {model: {'fit_sec': 0.0, 'score_sec': 0.0, 'rows': 0, 'groups': 0} for model in args.models}
+        totals = {model: {'fit_sec': 0.0, 'score_sec': 0.0, 'rows': 0, 'groups': 0} for model in DEFAULT_MODELS}
         for g, ((microcat, region), q) in enumerate(groups, 1):
             E = db.execute('''
                 SELECT user_id, item_id, strength, age_hours FROM interactions
@@ -232,7 +200,7 @@ def run(args):
             if not len(E) or E.item_id.nunique() < 3:
                 continue
             R, binary, Q, items, user_rows = encode_group(E, q)
-            for name in args.models:
+            for name in DEFAULT_MODELS:
                 scores, selected, fit, infer = fit_scores(name, args, R, binary, Q, user_rows)
                 rank_started = perf_counter()
                 rows = rows_for_group(scores, selected, items, q, contacts, name, args.top)
@@ -257,33 +225,10 @@ def run(args):
     scratch.rmdir()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--hours', type=int, required=True)
-    parser.add_argument('--requests', type=Path, required=True)
-    parser.add_argument('--data', type=Path, required=True)
-    parser.add_argument('--contacts', type=Path, help='optional same-cutoff cache of all prior contacts')
-    parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--models', nargs='+', choices=ALL_MODELS, default=DEFAULT_MODELS)
-    parser.add_argument('--threads', type=int, default=2)
-    parser.add_argument('--memory', default='1300MB')
-    parser.add_argument('--disk', default='750MB')
-    parser.add_argument('--lookback', type=int, default=168)
-    parser.add_argument('--top', type=int, default=80)
-    parser.add_argument('--neighbors', type=int, default=120)
-    parser.add_argument('--bm25-k1', type=float, default=1.2)
-    parser.add_argument('--bm25-b', type=float, default=0.75)
-    parser.add_argument('--graph-alpha', type=float, default=0.65)
-    parser.add_argument('--graph-beta', type=float, default=0.35)
-    parser.add_argument('--ease-limit', type=int, default=1250)
-    parser.add_argument('--ease-memory-mib', type=int, default=128)
-    parser.add_argument('--ease-l2', type=float, default=120)
-    parser.add_argument('--mf-iterations', type=int, default=8)
-    args = parser.parse_args()
-    if args.top < 1 or args.threads < 1 or args.neighbors < 1 or args.ease_limit < 2:
-        parser.error('неверные лимиты')
+def retrieve(data, root, hour):
+    args = argparse.Namespace(data=data, hours=hour, requests=root / f"requests_{hour}.parquet",
+        contacts=root / f"contacts_{hour}.parquet", out=root / f"retrieval_{hour}.parquet",
+        threads=2, memory="2GB", disk="2GB", lookback=168, top=80, neighbors=120,
+        bm25_k1=1.2, bm25_b=.75, graph_alpha=.65, graph_beta=.35,
+        ease_limit=1250, ease_memory_mib=128, ease_l2=120)
     run(args)
-
-
-if __name__ == '__main__':
-    main()

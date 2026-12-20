@@ -21,8 +21,8 @@ def connect(data_dir, scratch):
     scratch.mkdir(parents=True, exist_ok=True)
     db = duckdb.connect()
     db.execute("SET threads = 4")
-    db.execute("SET memory_limit = '4GB'")
-    db.execute("SET max_temp_directory_size = '2GB'")
+    db.execute("SET memory_limit = '8GB'")
+    db.execute("SET max_temp_directory_size = '10GB'")
     db.execute("SET temp_directory = ?", [str(scratch.resolve())])
     db.read_parquet(str(data_dir / "history.parquet")).create_view("history")
     db.read_parquet(str(data_dir / "catalog.parquet")).create_view("catalog")
@@ -80,7 +80,7 @@ def prepare_contacts(db, cutoff):
     """, [cutoff])
 
 
-def prepare_candidates(db, cutoff, models):
+def prepare_candidates(db, cutoff):
     started = perf_counter()
     db.execute("""
         CREATE TEMP TABLE request_groups AS
@@ -110,40 +110,8 @@ def prepare_candidates(db, cutoff, models):
         QUALIFY rank <= $3
     """, [cutoff - 72 * HOUR, cutoff, POPULAR_LIMIT])
     print(f"Популярность по группам · {perf_counter() - started:.1f} с", flush=True)
-    if "personal" in models:
-        prepare_personal(db, cutoff)
-    if set(models) & {"long", "hybrid", "covisit"}:
-        prepare_long(db, cutoff)
-    if "hybrid" in models:
-        prepare_neighbors(db, cutoff)
-    if "covisit" in models:
-        prepare_neighbors(db, cutoff, views_only=True)
-
-
-def prepare_personal(db, cutoff):
-    started = perf_counter()
-    db.execute("""
-        CREATE TEMP TABLE personal_items AS
-        WITH user_items AS (
-            SELECT h.user_id, h.item_id, max(event_time_offset_us) AS latest,
-                   max(event_time_offset_us) FILTER (WHERE event_type = 'favorite') AS favorite
-            FROM history h
-            SEMI JOIN (SELECT DISTINCT user_id FROM active_requests) r USING (user_id)
-            WHERE event_time_offset_us > $1 AND event_time_offset_us <= $2
-              AND event_type IN ('view', 'favorite')
-            GROUP BY h.user_id, h.item_id
-        )
-        SELECT user_id, microcat_id, region_id, item_id,
-               row_number() OVER (PARTITION BY user_id, microcat_id, region_id
-                                  ORDER BY favorite DESC NULLS LAST, latest DESC, item_id) AS rank
-        FROM user_items JOIN items USING (item_id)
-        JOIN request_groups USING (microcat_id, region_id)
-        ANTI JOIN contacts USING (user_id, item_id)
-        QUALIFY rank <= $3
-    """, [cutoff - 72 * HOUR, cutoff, PERSONAL_LIMIT])
-
-
-    print(f"Личная история за 72 ч · {perf_counter() - started:.1f} с", flush=True)
+    prepare_long(db, cutoff)
+    prepare_neighbors(db, cutoff)
 
 
 def prepare_long(db, cutoff):
@@ -178,7 +146,7 @@ def prepare_long(db, cutoff):
     print(f"Личная история за 21 день · {perf_counter() - started:.1f} с", flush=True)
 
 
-def prepare_neighbors(db, cutoff, views_only=False):
+def prepare_neighbors(db, cutoff):
     started = perf_counter()
     start = cutoff - 7 * 24 * HOUR
     db.execute("""
@@ -193,7 +161,6 @@ def prepare_neighbors(db, cutoff, views_only=False):
     """)
     # не делим историю покупателя
     partitions = 8
-    event_filter = "AND h.event_type = 'view'" if views_only else ""
     for part in range(partitions):
         db.execute(f"""
             INSERT INTO pair_weights
@@ -209,7 +176,6 @@ def prepare_neighbors(db, cutoff, views_only=False):
                 FROM history h SEMI JOIN request_groups USING (microcat_id, region_id)
                 WHERE h.event_time_offset_us > $1 AND h.event_time_offset_us <= $2
                   AND hash(h.user_id) % $3 = $4
-                  {event_filter}
             ), transitions AS (
                 SELECT s.user_id, a.anchor_item_id, s.microcat_id, s.region_id,
                        s.event_time_offset_us, unnest(s.next_events) AS dst
@@ -228,13 +194,12 @@ def prepare_neighbors(db, cutoff, views_only=False):
             SELECT anchor_item_id, microcat_id, region_id, item_id, sum(weight)
             FROM contributions GROUP BY anchor_item_id, microcat_id, region_id, item_id
         """, [start, cutoff, partitions, part, 24 * HOUR])
-    table = "covisit_neighbors" if views_only else "neighbors"
-    score = "weight" if views_only else "weight / pow(5 + coalesce(views, 0), 0.35)"
-    view_filter = "WHERE false" if views_only else """
+    score = "weight / pow(5 + coalesce(views, 0), 0.35)"
+    view_filter = """
             WHERE event_time_offset_us > $1 AND event_time_offset_us <= $2 AND event_type = 'view'
     """
     db.execute(f"""
-        CREATE TEMP TABLE {table} AS
+        CREATE TEMP TABLE neighbors AS
         WITH view_counts AS (
             SELECT h.item_id, count(*) AS views
             FROM history h SEMI JOIN (SELECT DISTINCT item_id FROM pair_weights) p USING (item_id)
@@ -250,9 +215,9 @@ def prepare_neighbors(db, cutoff, views_only=False):
                                            item_id) AS rank
         FROM pairs LEFT JOIN view_counts USING (item_id)
         QUALIFY rank <= 60
-    """, [] if views_only else [start, cutoff])
+    """, [start, cutoff])
     db.execute("DROP TABLE pair_weights")
-    label = "Переходы между просмотрами" if views_only else "Переходы между объявлениями"
+    label = "Переходы между объявлениями"
     print(f"{label} · {perf_counter() - started:.1f} с", flush=True)
 
 
@@ -297,47 +262,32 @@ def prepare_fallback(db):
     """)
 
 
-def rank_batch(db, model, limit, extended=False):
+def rank_batch(db, limit):
     context_p = """
         , (b.anchor_location_id = p.location_id)::INT AS same_location
         , p.daily_views, p.daily_messages, p.last_event_age_hours
-    """ if extended else ""
+    """
     context_f = context_p.replace("p.", "f.")
-    context_columns = ", " + ", ".join(CONTEXT_FEATURES) if extended else ""
-    personal_sql = ""
-    if model == "personal":
-        personal_sql = """
-            UNION ALL
-            SELECT b.request_id, p.item_id, 1.0 / (60 + p.rank) AS score
-            FROM batch b JOIN personal_items p USING (user_id, microcat_id, region_id)
-            WHERE p.item_id <> b.anchor_item_id
-        """
-    if model in ("long", "hybrid", "covisit"):
-        personal_sql = f"""
-            UNION ALL BY NAME
-            SELECT b.request_id, p.item_id, round(3e8 / (60 + p.rank))::BIGINT AS score,
-                   p.rank AS personal_rank, p.views AS personal_views,
-                   p.favorite::INT AS personal_favorite, p.age_hours {context_p}
-            FROM batch b JOIN long_items p USING (user_id, microcat_id, region_id)
-            WHERE p.item_id <> b.anchor_item_id
-        """
-    neighbors_table = "covisit_neighbors" if model == "covisit" else "neighbors"
+    context_columns = ", " + ", ".join(CONTEXT_FEATURES)
+    personal_sql = f"""
+        UNION ALL BY NAME
+        SELECT b.request_id, p.item_id, round(3e8 / (60 + p.rank))::BIGINT AS score,
+               p.rank AS personal_rank, p.views AS personal_views,
+               p.favorite::INT AS personal_favorite, p.age_hours {context_p}
+        FROM batch b JOIN long_items p USING (user_id, microcat_id, region_id)
+        WHERE p.item_id <> b.anchor_item_id
+    """
     neighbors_sql = f"""
         UNION ALL BY NAME
         SELECT b.request_id, p.item_id, round(1.4e8 / (60 + p.rank))::BIGINT AS score,
                p.rank AS neighbor_rank, p.weight AS pair_weight, p.views AS destination_views {context_p}
-        FROM batch b JOIN {neighbors_table} p USING (anchor_item_id, microcat_id, region_id)
+        FROM batch b JOIN neighbors p USING (anchor_item_id, microcat_id, region_id)
         ANTI JOIN contacts c ON c.user_id = b.user_id AND c.item_id = p.item_id
         WHERE p.item_id <> b.anchor_item_id
-    """ if model in ("hybrid", "covisit") else ""
-    popular_score = "1.0 / (60 + p.rank)"
-    if model in ("long", "hybrid", "covisit"):
-        popular_score = "round(1e8 / (60 + p.rank))::BIGINT"
-    popular_features = ""
-    feature_aggregates = ""
-    if model in ("hybrid", "covisit"):
-        popular_features = ", p.rank AS popular_rank, p.messages, p.favorites, p.views" + context_p
-        feature_aggregates = "".join(f", max({name}) AS {name}" for name in FEATURES[:-1] + (CONTEXT_FEATURES if extended else ()))
+    """
+    popular_score = "round(1e8 / (60 + p.rank))::BIGINT"
+    popular_features = ", p.rank AS popular_rank, p.messages, p.favorites, p.views" + context_p
+    feature_aggregates = "".join(f", max({name}) AS {name}" for name in FEATURES[:-1] + CONTEXT_FEATURES)
     db.execute(f"""
         CREATE OR REPLACE TEMP TABLE ranked AS
         WITH candidates AS (
@@ -414,3 +364,35 @@ def set_batch(db, start):
         SELECT request_id, user_id, anchor_item_id, microcat_id, region_id, anchor_location_id
         FROM ordered_requests WHERE row_id > $1 AND row_id <= $2
     """, [start, start + BATCH_SIZE])
+
+
+def prepare_labels(db, cutoff):
+    # события на границе идут в признаки
+    db.execute("""
+        CREATE TEMP TABLE labels AS
+        WITH messages AS (
+            SELECT DISTINCT user_id, item_id
+            FROM history
+            WHERE event_type = 'first_text_message'
+              AND event_time_offset_us > $1 AND event_time_offset_us <= $2
+        )
+        SELECT r.request_id, m.item_id
+        FROM messages m
+        JOIN items i USING (item_id)
+        JOIN requests r USING (user_id, microcat_id, region_id)
+        ANTI JOIN contacts c ON c.user_id = m.user_id AND c.item_id = m.item_id
+        WHERE m.item_id <> r.anchor_item_id
+    """, [cutoff, cutoff + 24 * HOUR])
+    db.execute("""
+        CREATE TEMP TABLE label_counts AS
+        SELECT request_id, count(*) AS n FROM labels GROUP BY request_id
+    """)
+    # запросы без меток дают ноль
+    db.execute("""
+        CREATE TEMP VIEW active_requests AS
+        SELECT r.* FROM requests r SEMI JOIN label_counts USING (request_id)
+    """)
+
+
+def write_parquet(db, query, path, params=()):
+    db.execute(f"COPY ({query}) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)", [*params, str(path)])

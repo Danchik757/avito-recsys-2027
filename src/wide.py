@@ -1,9 +1,8 @@
-import argparse
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from collect import write_parquet
+from main import write_parquet
 from enrich import FEATURES as EXTRA_FEATURES, enriched_query, prepare_features
 from main import CONTEXT_FEATURES, FEATURES, HOUR, connect, prepare_snapshot
 
@@ -16,9 +15,9 @@ def load_inputs(db, data_dir, root, hours):
     prepare_snapshot(db, data_dir, cutoff)
     db.execute("""
         CREATE OR REPLACE TEMP TABLE requests AS
-        SELECT * EXCLUDE (n) FROM read_parquet($1)
+        SELECT * FROM read_parquet($1)
     """, [str(root / f"requests_{hours}.parquet")])
-    for name in ("contacts", "labels", "alt_rich"):
+    for name in ("contacts", "alt_rich"):
         db.read_parquet(str(root / f"{name}_{hours}.parquet")).create_view(name)
 
 
@@ -171,51 +170,6 @@ def fuse(db):
         """, [start])
 
 
-def report(db, name, candidates, unique=None):
-    rows = db.execute(f"""
-        WITH source AS ({candidates}), by_request AS (
-            SELECT s.request_id,count(*) AS size,count(l.item_id) AS hits
-            FROM source s LEFT JOIN labels l USING (request_id,item_id)
-            GROUP BY s.request_id
-        ), truth AS (SELECT request_id,count(*) AS n FROM labels GROUP BY request_id)
-        SELECT avg(coalesce(hits,0)*1.0/n),avg((coalesce(hits,0)>0)::INT),
-               avg((size IS NOT NULL)::INT),sum(coalesce(hits,0)),count(*)
-        FROM truth LEFT JOIN by_request USING (request_id)
-    """).fetchone()
-    recall, hit, coverage, hits, total = rows
-    if not total:
-        return
-    suffix = f" · уникальных попаданий {unique:,}" if unique is not None else ""
-    print(f"{name} · Recall {recall:.6f} · Hit {hit:.6f} · покрытие {coverage:.6f}"
-          f" · попаданий {hits:,} · N={total:,}{suffix}", flush=True)
-
-
-def diagnostics(db, graph_columns):
-    counts = "+".join(f"({rank} IS NOT NULL)::INT" for rank in SOURCE_RANKS)
-    db.execute(f"""
-        CREATE TEMP TABLE source_hits AS
-        SELECT s.request_id,s.item_id,{", ".join(f"max({rank}) AS {rank}" for rank in SOURCE_RANKS)}
-        FROM source_rows s SEMI JOIN labels l USING (request_id,item_id)
-        GROUP BY s.request_id,s.item_id
-    """)
-    for rank in SOURCE_RANKS:
-        unique = db.execute(f"""
-            SELECT count(*) FROM source_hits WHERE ({counts})=1 AND {rank} IS NOT NULL
-        """).fetchone()[0]
-        report(db, rank, f"SELECT request_id,item_id FROM source_rows WHERE {rank} IS NOT NULL", unique)
-    graph_ranks = [name for name in graph_columns if name.startswith("wide_rank_")]
-    if graph_ranks:
-        print("Графовые абляции @100 до ограничения общего пула", flush=True)
-    for rank in graph_ranks:
-        others = " AND ".join(f"coalesce({other}, 101)>100" for other in graph_ranks if other != rank) or "true"
-        unique = db.execute(f"""
-            SELECT count(*) FROM wide_graph SEMI JOIN labels USING (request_id,item_id)
-            WHERE {rank}<=100 AND {others}
-        """).fetchone()[0]
-        report(db, rank, f"SELECT request_id,item_id FROM wide_graph WHERE {rank}<=100", unique)
-    report(db, "Wider@500", "SELECT request_id,item_id FROM wider")
-
-
 def validate(db):
     result = db.execute("""
         WITH checks AS (
@@ -271,12 +225,11 @@ def prepare_output(db, cutoff, graph_columns):
     graph = [f"g.{name}" for name in graph_columns if name not in reserved | set(SOURCE_RANKS)]
     ranks = [f"p.{name}" for name in (*SOURCE_RANKS, "wide_rrf_score")]
     return f"""
-        SELECT p.request_id,p.item_id,p.position,(l.item_id IS NOT NULL)::UTINYINT AS target,
+        SELECT p.request_id,p.item_id,p.position,
                {", ".join(base + ranks + graph)}
         FROM ({enriched_query()}) p
         LEFT JOIN alt_rich a USING (request_id,item_id)
         LEFT JOIN wide_graph g USING (request_id,item_id)
-        LEFT JOIN labels l USING (request_id,item_id)
         LEFT JOIN activity t ON t.item_id=p.item_id
         LEFT JOIN items i ON i.item_id=p.item_id
         JOIN requests r ON r.request_id=p.request_id
@@ -299,34 +252,11 @@ def run(hours, data_dir, root):
             prepare_location_sources(db,cutoff)
             build_sources(db)
             fuse(db)
-            diagnostics(db,graph_columns)
             validate(db)
             db.execute("DROP TABLE source_rows")
-            db.execute("DROP TABLE source_hits")
             db.execute("DROP TABLE group_items")
             query=prepare_output(db,cutoff,graph_columns)
             part=stage/destination.name
             write_parquet(db,query,part,(cutoff,HOUR))
-            bad = db.execute("""
-                SELECT count(*) FROM read_parquet($1) p LEFT JOIN labels l USING (request_id,item_id)
-                WHERE p.target IS DISTINCT FROM (l.item_id IS NOT NULL)::UTINYINT
-            """,[str(part)]).fetchone()[0]
-            if bad:
-                raise ValueError(f"не совпало меток: {bad}")
         part.replace(destination)
     print(f"{destination} · {perf_counter()-started:.1f} с",flush=True)
-
-
-def main():
-    parser=argparse.ArgumentParser(description="Сбор расширенного пула до 500 объявлений")
-    parser.add_argument("--hours",type=int,required=True)
-    parser.add_argument("--data-dir",type=Path,default=Path("public_dataset"))
-    parser.add_argument("--output-dir",type=Path,default=Path("."))
-    args=parser.parse_args()
-    if args.hours > -24:
-        parser.error("--hours должен быть не больше -24")
-    run(args.hours, args.data_dir, args.output_dir)
-
-
-if __name__=="__main__":
-    main()

@@ -1,8 +1,4 @@
-import argparse
-from pathlib import Path
-from tempfile import TemporaryDirectory
-
-from main import HOUR, connect
+from main import HOUR
 
 
 FEATURES = {
@@ -136,42 +132,3 @@ def enriched_query(source="pool"):
                 AND a.microcat_id=p.microcat_id AND a.region_id=p.region_id
             LEFT JOIN anchor_contacts c ON c.user_id=p.user_id AND c.item_id=p.anchor_item_id
     """
-
-
-def enrich(db, cutoff, output_path):
-    prepare_features(db, cutoff)
-    db.execute(f"""
-        COPY ({enriched_query()}) TO $3 (FORMAT PARQUET, COMPRESSION ZSTD)
-    """, [cutoff, HOUR, str(output_path)])
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Дополнительные признаки кандидатов")
-    parser.add_argument("--hours", type=int, required=True)
-    parser.add_argument("--prefix", choices=("pool", "alt"), default="pool")
-    parser.add_argument("--data-dir", type=Path, default=Path("public_dataset"))
-    parser.add_argument("--output-dir", type=Path, default=Path("."))
-    args = parser.parse_args()
-    if args.hours > 0:
-        parser.error("--hours должен быть не больше 0")
-    output_prefix = "rich" if args.prefix == "pool" else "alt_rich"
-    source = args.output_dir / f"{args.prefix}_{args.hours}.parquet"
-    destination = args.output_dir / f"{output_prefix}_{args.hours}.parquet"
-    scratch = args.output_dir / ".scratch" / f"enrich_{args.prefix}_{args.hours}"
-    with connect(args.data_dir, scratch) as db, TemporaryDirectory(dir=args.output_dir) as work_dir:
-        db.read_parquet(str(source)).create_view("pool")
-        partial = Path(work_dir) / destination.name
-        enrich(db, args.hours * HOUR, partial)
-        partial.replace(destination)
-    feature_path = Path(__file__).with_name("extra.txt")
-    feature_names = " ".join(FEATURES) + "\n"
-    if not feature_path.is_file() or feature_path.read_text(encoding="utf-8") != feature_names:
-        with TemporaryDirectory(dir=feature_path.parent) as work_dir:
-            partial = Path(work_dir) / feature_path.name
-            partial.write_text(feature_names, encoding="utf-8")
-            partial.replace(feature_path)
-    print(f"{destination} · {len(FEATURES)} признаков", flush=True)
-
-
-if __name__ == "__main__":
-    main()
