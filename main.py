@@ -1,6 +1,7 @@
 import argparse
 import csv
 from pathlib import Path
+from shlex import quote
 from time import perf_counter
 
 import duckdb
@@ -18,6 +19,13 @@ FEATURES = (
 )
 
 
+CONTEXT_FEATURES = ("same_location", "daily_views", "daily_messages", "last_event_age_hours")
+
+
+def catboost_path(scratch, basic):
+    return scratch / ("model.cbm" if basic else "model_extended.cbm")
+
+
 def connect(data_dir, scratch):
     scratch.mkdir(parents=True, exist_ok=True)
     db = duckdb.connect()
@@ -32,11 +40,11 @@ def connect(data_dir, scratch):
 
 def prepare_snapshot(db, data_dir, cutoff):
     if cutoff == 0:
-        db.execute("CREATE TEMP VIEW items AS SELECT item_id, microcat_id, region_id FROM catalog")
+        db.execute("CREATE TEMP VIEW items AS SELECT item_id, microcat_id, region_id, location_id FROM catalog")
         db.read_parquet(str(data_dir / "requests_extra.parquet")).create_view("test_requests")
         db.execute("""
             CREATE TEMP TABLE requests AS
-            SELECT r.request_id, r.user_id, r.anchor_item_id, i.microcat_id, i.region_id
+            SELECT r.request_id, r.user_id, r.anchor_item_id, i.microcat_id, i.region_id, i.location_id AS anchor_location_id
             FROM test_requests r
             LEFT JOIN items i ON i.item_id = r.anchor_item_id
         """)
@@ -44,12 +52,12 @@ def prepare_snapshot(db, data_dir, cutoff):
 
     db.execute("""
         CREATE TEMP TABLE items AS
-        SELECT item_id, meta.mc AS microcat_id, meta.rg AS region_id
+        SELECT item_id, meta.mc AS microcat_id, meta.rg AS region_id, meta.loc AS location_id
         FROM (
             SELECT item_id,
-                   arg_max(struct_pack(mc := microcat_id, rg := region_id),
+                   arg_max(struct_pack(mc := microcat_id, rg := region_id, loc := location_id),
                            struct_pack(t := event_time_offset_us,
-                                       mc := microcat_id, rg := region_id)) AS meta
+                                       mc := microcat_id, rg := region_id, loc := location_id)) AS meta
             FROM history
             WHERE event_time_offset_us <= $1
             GROUP BY item_id
@@ -66,8 +74,9 @@ def prepare_snapshot(db, data_dir, cutoff):
               AND event_type = 'view' AND region_id IS NOT NULL AND microcat_id IS NOT NULL
             GROUP BY user_id, microcat_id, region_id
         )
-        SELECT row_number() OVER (ORDER BY user_id, microcat_id, region_id) AS request_id, *
-        FROM anchors
+        SELECT row_number() OVER (ORDER BY a.user_id, a.microcat_id, a.region_id) AS request_id,
+               a.*, i.location_id AS anchor_location_id
+        FROM anchors a LEFT JOIN items i ON i.item_id = a.anchor_item_id
     """, [cutoff - 6 * HOUR, cutoff])
 
 
@@ -112,10 +121,12 @@ def prepare_candidates(db, cutoff, models):
     print(f"Популярность по группам · {perf_counter() - started:.1f} с", flush=True)
     if "personal" in models:
         prepare_personal(db, cutoff)
-    if "long" in models or "hybrid" in models:
+    if set(models) & {"long", "hybrid", "covisit"}:
         prepare_long(db, cutoff)
     if "hybrid" in models:
         prepare_neighbors(db, cutoff)
+    if "covisit" in models:
+        prepare_neighbors(db, cutoff, views_only=True)
 
 
 def prepare_personal(db, cutoff):
@@ -176,11 +187,11 @@ def prepare_long(db, cutoff):
     print(f"Личная история за 21 день · {perf_counter() - started:.1f} с", flush=True)
 
 
-def prepare_neighbors(db, cutoff):
+def prepare_neighbors(db, cutoff, views_only=False):
     started = perf_counter()
     start = cutoff - 7 * 24 * HOUR
     db.execute("""
-        CREATE TEMP TABLE anchors AS
+        CREATE OR REPLACE TEMP TABLE anchors AS
         SELECT DISTINCT anchor_item_id, microcat_id, region_id FROM active_requests
         WHERE microcat_id IS NOT NULL AND region_id IS NOT NULL
     """)
@@ -189,9 +200,11 @@ def prepare_neighbors(db, cutoff):
         SELECT a.anchor_item_id, a.microcat_id, a.region_id, i.item_id, 0::HUGEINT AS weight
         FROM anchors a CROSS JOIN items i WHERE false
     """)
+    # Хеш по пользователю сохраняет его последовательность целиком и снижает пик памяти.
     partitions = 8
+    event_filter = "AND h.event_type = 'view'" if views_only else ""
     for part in range(partitions):
-        db.execute("""
+        db.execute(f"""
             INSERT INTO pair_weights
             WITH sequence AS (
                 SELECT h.user_id, h.microcat_id, h.region_id, h.item_id, h.event_type,
@@ -205,6 +218,7 @@ def prepare_neighbors(db, cutoff):
                 FROM history h SEMI JOIN request_groups USING (microcat_id, region_id)
                 WHERE h.event_time_offset_us > $1 AND h.event_time_offset_us <= $2
                   AND hash(h.user_id) % $3 = $4
+                  {event_filter}
             ), transitions AS (
                 SELECT s.user_id, a.anchor_item_id, s.microcat_id, s.region_id,
                        s.event_time_offset_us, unnest(s.next_events) AS dst
@@ -223,12 +237,17 @@ def prepare_neighbors(db, cutoff):
             SELECT anchor_item_id, microcat_id, region_id, item_id, sum(weight)
             FROM contributions GROUP BY anchor_item_id, microcat_id, region_id, item_id
         """, [start, cutoff, partitions, part, 24 * HOUR])
-    db.execute("""
-        CREATE TEMP TABLE neighbors AS
+    table = "covisit_neighbors" if views_only else "neighbors"
+    score = "weight" if views_only else "weight / pow(5 + coalesce(views, 0), 0.35)"
+    view_filter = "WHERE false" if views_only else """
+            WHERE event_time_offset_us > $1 AND event_time_offset_us <= $2 AND event_type = 'view'
+    """
+    db.execute(f"""
+        CREATE TEMP TABLE {table} AS
         WITH view_counts AS (
             SELECT h.item_id, count(*) AS views
             FROM history h SEMI JOIN (SELECT DISTINCT item_id FROM pair_weights) p USING (item_id)
-            WHERE event_time_offset_us > $1 AND event_time_offset_us <= $2 AND event_type = 'view'
+            {view_filter}
             GROUP BY h.item_id
         ), pairs AS (
             SELECT anchor_item_id, microcat_id, region_id, item_id, sum(weight) AS weight
@@ -236,13 +255,44 @@ def prepare_neighbors(db, cutoff):
         )
         SELECT anchor_item_id, microcat_id, region_id, item_id, weight, coalesce(views, 0) AS views,
                row_number() OVER (PARTITION BY anchor_item_id, microcat_id, region_id
-                                  ORDER BY weight / pow(5 + coalesce(views, 0), 0.35) DESC,
+                                  ORDER BY {score} DESC,
                                            item_id) AS rank
         FROM pairs LEFT JOIN view_counts USING (item_id)
         QUALIFY rank <= 60
-    """, [start, cutoff])
+    """, [] if views_only else [start, cutoff])
     db.execute("DROP TABLE pair_weights")
-    print(f"Переходы между объявлениями · {perf_counter() - started:.1f} с", flush=True)
+    label = "Переходы между просмотрами" if views_only else "Переходы между объявлениями"
+    print(f"{label} · {perf_counter() - started:.1f} с", flush=True)
+
+
+def prepare_item_context(db, cutoff):
+    started = perf_counter()
+    db.execute("""
+        CREATE TEMP TABLE item_context AS
+        WITH activity AS (
+            SELECT item_id, count(*) FILTER (WHERE event_type = 'view') AS daily_views,
+                   count(*) FILTER (WHERE event_type = 'first_text_message') AS daily_messages,
+                   ($2 - max(event_time_offset_us)) / $3 AS last_event_age_hours
+            FROM history
+            WHERE event_time_offset_us > $1 AND event_time_offset_us <= $2
+            GROUP BY item_id
+        )
+        SELECT i.item_id, i.location_id, coalesce(a.daily_views, 0) AS daily_views,
+               coalesce(a.daily_messages, 0) AS daily_messages, a.last_event_age_hours
+        FROM items i SEMI JOIN request_groups USING (microcat_id, region_id)
+        LEFT JOIN activity a USING (item_id)
+    """, [cutoff - 24 * HOUR, cutoff, HOUR])
+    for source in ("popular", "long_items", "neighbors", "fallback"):
+        db.execute(f"""
+            CREATE OR REPLACE TEMP TABLE {source} AS
+            SELECT s.*, c.* EXCLUDE (item_id)
+            FROM {source} s JOIN item_context c USING (item_id)
+            ORDER BY {"slot" if source == "fallback" else
+                      "user_id" if source == "long_items" else
+                      "anchor_item_id" if source == "neighbors" else "microcat_id"}
+        """)
+    db.execute("DROP TABLE item_context")
+    print(f"Контекст объявлений за 24 ч · {perf_counter() - started:.1f} с", flush=True)
 
 
 def prepare_fallback(db):
@@ -256,7 +306,13 @@ def prepare_fallback(db):
     """)
 
 
-def rank_batch(db, model, limit):
+def rank_batch(db, model, limit, extended=False):
+    context_p = """
+        , (b.anchor_location_id = p.location_id)::INT AS same_location
+        , p.daily_views, p.daily_messages, p.last_event_age_hours
+    """ if extended else ""
+    context_f = context_p.replace("p.", "f.")
+    context_columns = ", " + ", ".join(CONTEXT_FEATURES) if extended else ""
     personal_sql = ""
     if model == "personal":
         personal_sql = """
@@ -265,31 +321,32 @@ def rank_batch(db, model, limit):
             FROM batch b JOIN personal_items p USING (user_id, microcat_id, region_id)
             WHERE p.item_id <> b.anchor_item_id
         """
-    if model in ("long", "hybrid"):
-        personal_sql = """
+    if model in ("long", "hybrid", "covisit"):
+        personal_sql = f"""
             UNION ALL BY NAME
             SELECT b.request_id, p.item_id, round(3e8 / (60 + p.rank))::BIGINT AS score,
                    p.rank AS personal_rank, p.views AS personal_views,
-                   p.favorite::INT AS personal_favorite, p.age_hours
+                   p.favorite::INT AS personal_favorite, p.age_hours {context_p}
             FROM batch b JOIN long_items p USING (user_id, microcat_id, region_id)
             WHERE p.item_id <> b.anchor_item_id
         """
-    neighbors_sql = """
+    neighbors_table = "covisit_neighbors" if model == "covisit" else "neighbors"
+    neighbors_sql = f"""
         UNION ALL BY NAME
         SELECT b.request_id, p.item_id, round(1.4e8 / (60 + p.rank))::BIGINT AS score,
-               p.rank AS neighbor_rank, p.weight AS pair_weight, p.views AS destination_views
-        FROM batch b JOIN neighbors p USING (anchor_item_id, microcat_id, region_id)
+               p.rank AS neighbor_rank, p.weight AS pair_weight, p.views AS destination_views {context_p}
+        FROM batch b JOIN {neighbors_table} p USING (anchor_item_id, microcat_id, region_id)
         ANTI JOIN contacts c ON c.user_id = b.user_id AND c.item_id = p.item_id
         WHERE p.item_id <> b.anchor_item_id
-    """ if model == "hybrid" else ""
+    """ if model in ("hybrid", "covisit") else ""
     popular_score = "1.0 / (60 + p.rank)"
-    if model in ("long", "hybrid"):
+    if model in ("long", "hybrid", "covisit"):
         popular_score = "round(1e8 / (60 + p.rank))::BIGINT"
     popular_features = ""
     feature_aggregates = ""
-    if model == "hybrid":
-        popular_features = ", p.rank AS popular_rank, p.messages, p.favorites, p.views"
-        feature_aggregates = "".join(f", max({name}) AS {name}" for name in FEATURES[:-1])
+    if model in ("hybrid", "covisit"):
+        popular_features = ", p.rank AS popular_rank, p.messages, p.favorites, p.views" + context_p
+        feature_aggregates = "".join(f", max({name}) AS {name}" for name in FEATURES[:-1] + (CONTEXT_FEATURES if extended else ()))
     db.execute(f"""
         CREATE OR REPLACE TEMP TABLE ranked AS
         WITH candidates AS (
@@ -324,10 +381,10 @@ def rank_batch(db, model, limit):
         """, [slot, slot + POPULAR_LIMIT])
         if not db.execute("SELECT EXISTS (FROM page)").fetchone()[0]:
             break
-        db.execute("""
-            INSERT INTO ranked (request_id, item_id, position)
+        db.execute(f"""
+            INSERT INTO ranked (request_id, item_id, position {context_columns})
             SELECT b.request_id, f.item_id,
-                   b.n + row_number() OVER (PARTITION BY b.request_id ORDER BY f.slot) AS position
+                   b.n + row_number() OVER (PARTITION BY b.request_id ORDER BY f.slot) AS position {context_f}
             FROM short b JOIN page f USING (microcat_id, region_id)
             ANTI JOIN contacts c ON c.user_id = b.user_id AND c.item_id = f.item_id
             ANTI JOIN ranked a ON a.request_id = b.request_id AND a.item_id = f.item_id
@@ -337,7 +394,7 @@ def rank_batch(db, model, limit):
         db.execute("""
             CREATE OR REPLACE TEMP TABLE short AS
             SELECT b.request_id, b.user_id, b.anchor_item_id, b.microcat_id, b.region_id,
-                   coalesce(a.n, 0) AS n
+                   b.anchor_location_id, coalesce(a.n, 0) AS n
             FROM short b LEFT JOIN (
                 SELECT request_id, count(*) AS n FROM ranked SEMI JOIN short USING (request_id)
                 GROUP BY request_id
@@ -351,11 +408,12 @@ def rank_batch(db, model, limit):
         slot += POPULAR_LIMIT
 
 
-def candidate_features(db, with_labels=False):
+def candidate_features(db, with_labels=False, extended=False):
     import numpy as np
 
     # Порядок строк используется и при записи предсказаний обратно в DuckDB.
-    features_sql = ", ".join(f"a.{name}::FLOAT AS {name}" for name in FEATURES)
+    names = FEATURES + CONTEXT_FEATURES if extended else FEATURES
+    features_sql = ", ".join(f"a.{name}::FLOAT AS {name}" for name in names)
     targets_sql = ", (l.item_id IS NOT NULL)::UTINYINT AS target" if with_labels else ""
     join_sql = "LEFT JOIN labels l USING (request_id, item_id)" if with_labels else ""
     data = db.execute(f"""
@@ -363,11 +421,20 @@ def candidate_features(db, with_labels=False):
         FROM ranked a {join_sql}
         ORDER BY a.request_id, a.position
     """).fetchnumpy()
-    features = np.column_stack([np.ma.filled(data[name], np.nan) for name in FEATURES])
+    features = np.column_stack([np.ma.filled(data[name], np.nan) for name in names])
     return features, data.get("target")
 
 
 def load_catboost(path):
+    if not path.is_file():
+        basic = " --basic-features" if path.name == "model.cbm" else ""
+        scratch = quote(str(path.parent))
+        raise SystemExit(
+            f"Модель CatBoost отсутствует: {path}\n"
+            f"Обучите её командой .venv/bin/python validation.py --cutoff-hours -72 "
+            f"--model catboost --scratch {scratch}{basic}"
+        )
+
     from catboost import CatBoostClassifier
 
     model = CatBoostClassifier()
@@ -375,8 +442,8 @@ def load_catboost(path):
     return model
 
 
-def rerank(db, model):
-    features, _ = candidate_features(db)
+def rerank(db, model, extended=False):
+    features, _ = candidate_features(db, extended=extended)
     if not len(features):
         return
     scores = model.predict(features, prediction_type="RawFormulaVal", thread_count=4)
@@ -407,18 +474,20 @@ def prepare_batches(db):
 def set_batch(db, start):
     db.execute("""
         CREATE OR REPLACE TEMP TABLE batch AS
-        SELECT request_id, user_id, anchor_item_id, microcat_id, region_id
+        SELECT request_id, user_id, anchor_item_id, microcat_id, region_id, anchor_location_id
         FROM ordered_requests WHERE row_id > $1 AND row_id <= $2
     """, [start, start + BATCH_SIZE])
 
 
-def export(db, data_dir, output_dir, model, reranker=None):
+def export(db, data_dir, output_dir, model, reranker=None, extended=False):
     start_time = perf_counter()
     prepare_snapshot(db, data_dir, 0)
     prepare_contacts(db, 0)
     db.execute("CREATE TEMP VIEW active_requests AS SELECT * FROM requests")
     prepare_candidates(db, 0, (model,))
     prepare_fallback(db)
+    if extended:
+        prepare_item_context(db, 0)
     total = prepare_batches(db)
     small_ids = {
         row[0] for row in db.execute(
@@ -438,9 +507,9 @@ def export(db, data_dir, output_dir, model, reranker=None):
             writer.writerow(("request_id", "item_ids"))
         for start in range(0, total, BATCH_SIZE):
             set_batch(db, start)
-            rank_batch(db, model, 100 if reranker else 10)
+            rank_batch(db, model, 100 if reranker else 10, extended=extended)
             if reranker:
-                rerank(db, reranker)
+                rerank(db, reranker, extended=extended)
             rows = db.execute("""
                 SELECT b.request_id, coalesce(string_agg(a.item_id::VARCHAR, ' ' ORDER BY a.position), '')
                 FROM batch b LEFT JOIN ranked a USING (request_id)
@@ -463,11 +532,13 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path("public_dataset"))
     parser.add_argument("--scratch", type=Path, default=Path(".scratch"))
     parser.add_argument("--output-dir", type=Path, default=Path("."))
-    parser.add_argument("--model", choices=(*MODELS, "catboost"), default="personal")
+    parser.add_argument("--model", choices=(*MODELS, "catboost"), default="catboost")
+    parser.add_argument("--basic-features", action="store_true")
     args = parser.parse_args()
-    reranker = load_catboost(args.scratch / "model.cbm") if args.model == "catboost" else None
+    extended = args.model == "catboost" and not args.basic_features
+    reranker = load_catboost(catboost_path(args.scratch, args.basic_features)) if args.model == "catboost" else None
     with connect(args.data_dir, args.scratch) as db:
-        export(db, args.data_dir, args.output_dir, "hybrid" if reranker else args.model, reranker)
+        export(db, args.data_dir, args.output_dir, "hybrid" if reranker else args.model, reranker, extended=extended)
 
 
 if __name__ == "__main__":
