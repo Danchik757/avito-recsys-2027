@@ -6,13 +6,16 @@ from main import (
     BATCH_SIZE,
     HOUR,
     MODELS,
+    candidate_features,
     connect,
+    load_catboost,
     prepare_batches,
     prepare_candidates,
     prepare_contacts,
     prepare_fallback,
     prepare_snapshot,
     rank_batch,
+    rerank,
     set_batch,
 )
 
@@ -61,19 +64,58 @@ def batch_metrics(db):
     """).fetchone()
 
 
-def evaluate(db, model, total, positive):
+def train_catboost(db, positive, path):
+    import numpy as np
+    from catboost import CatBoostClassifier
+
     started = perf_counter()
-    recall = ndcg = full = empty = 0
+    features = []
+    targets = []
+    for start in range(0, positive, BATCH_SIZE):
+        set_batch(db, start)
+        rank_batch(db, "hybrid", 100)
+        x, y = candidate_features(db, with_labels=True)
+        features.append(x)
+        targets.append(y)
+    if not targets:
+        raise ValueError("Нет запросов с метками для обучения CatBoost")
+    x = np.concatenate(features)
+    y = np.concatenate(targets)
+    del features, targets
+    if np.unique(y).size < 2:
+        raise ValueError("Для обучения CatBoost нужны кандидаты обоих классов")
+    model = CatBoostClassifier(
+        iterations=140, depth=6, learning_rate=0.1, random_seed=42,
+        thread_count=4, allow_writing_files=False, verbose=False,
+    )
+    model.fit(x, y)
+    model.save_model(str(path))
+    print(f"CatBoost · {len(y):,} кандидатов · {perf_counter() - started:.1f} с", flush=True)
+
+
+def evaluate(db, model, total, positive, reranker=None):
+    started = perf_counter()
+    base = [0.0, 0.0, 0, 0]
+    reranked = [0.0, 0.0, 0, 0]
+    rerank_time = 0.0
     for start in range(0, positive, BATCH_SIZE):
         set_batch(db, start)
         rank_batch(db, model, 100)
-        batch_recall, batch_ndcg, batch_full, batch_empty = batch_metrics(db)
-        recall += batch_recall
-        ndcg += batch_ndcg
-        full += batch_full
-        empty += batch_empty
+        base = [value + increment for value, increment in zip(base, batch_metrics(db))]
+        if reranker is not None:
+            rerank_start = perf_counter()
+            rerank(db, reranker)
+            reranked = [value + increment for value, increment in zip(reranked, batch_metrics(db))]
+            rerank_time += perf_counter() - rerank_start
 
-    print(f"{model} · {perf_counter() - started:.1f} с")
+    print_metrics(model, base, total, positive, perf_counter() - started - rerank_time)
+    if reranker is not None:
+        print_metrics("catboost", reranked, total, positive, rerank_time)
+
+
+def print_metrics(model, totals, total, positive, duration):
+    recall, ndcg, full, empty = totals
+    print(f"{model} · {duration:.1f} с")
     print(f"  Запросы с метками: Recall@100 {recall / max(1, positive):.6f}, "
           f"NDCG@10 {ndcg / max(1, positive):.6f}")
     print(f"  Все запросы (нулевые оценки без меток): Recall@100 {recall / max(1, total):.6f}, "
@@ -85,11 +127,14 @@ def main():
     parser = argparse.ArgumentParser(description="Историческая оценка рекомендаций")
     parser.add_argument("--data-dir", type=Path, default=Path("public_dataset"))
     parser.add_argument("--scratch", type=Path, default=Path(".scratch"))
-    parser.add_argument("--cutoff-hours", type=int, choices=(-48, -24), default=-48)
-    parser.add_argument("--model", choices=(*MODELS, "both", "all"), default="all")
+    parser.add_argument("--cutoff-hours", type=int, choices=(-72, -48, -24), default=-48)
+    parser.add_argument("--model", choices=(*MODELS, "both", "all", "catboost"), default="all")
     args = parser.parse_args()
     started = perf_counter()
     cutoff = args.cutoff_hours * HOUR
+    model_path = args.scratch / "model.cbm"
+    training = args.model == "catboost" and args.cutoff_hours == -72
+    reranker = load_catboost(model_path) if args.model == "catboost" and not training else None
     with connect(args.data_dir, args.scratch) as db:
         prepare_snapshot(db, args.data_dir, cutoff)
         total = db.execute("SELECT count(*) FROM requests").fetchone()[0]
@@ -99,13 +144,18 @@ def main():
         positive = prepare_batches(db)
         print(f"С метками {positive:,} запросов", flush=True)
         models = MODELS if args.model == "all" else (args.model,)
+        if args.model == "catboost":
+            models = ("hybrid",)
         if args.model == "both":
             models = ("baseline", "personal")
         prepare_candidates(db, cutoff, models)
         prepare_fallback(db)
         print(f"Подготовка заняла {perf_counter() - started:.1f} с", flush=True)
-        for model in models:
-            evaluate(db, model, total, positive)
+        if training:
+            train_catboost(db, positive, model_path)
+        else:
+            for model in models:
+                evaluate(db, model, total, positive, reranker)
 
 
 if __name__ == "__main__":

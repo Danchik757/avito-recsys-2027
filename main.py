@@ -11,6 +11,11 @@ POPULAR_LIMIT = 150
 PERSONAL_LIMIT = 80
 BATCH_SIZE = 10_000
 MODELS = ("baseline", "personal", "long", "hybrid")
+FEATURES = (
+    "popular_rank", "personal_rank", "neighbor_rank", "personal_views",
+    "personal_favorite", "age_hours", "messages", "favorites", "views",
+    "pair_weight", "destination_views", "position",
+)
 
 
 def connect(data_dir, scratch):
@@ -97,7 +102,7 @@ def prepare_candidates(db, cutoff, models):
                    count(*) FILTER (WHERE signal = 1) AS views
             FROM visitors GROUP BY item_id
         )
-        SELECT microcat_id, region_id, item_id,
+        SELECT microcat_id, region_id, item_id, messages, favorites, views,
                row_number() OVER (PARTITION BY microcat_id, region_id
                                   ORDER BY messages DESC, favorites DESC, views DESC, item_id) AS rank
         FROM counts JOIN items USING (item_id)
@@ -153,7 +158,8 @@ def prepare_long(db, cutoff):
               AND event_type IN ('view', 'favorite')
             GROUP BY h.user_id, h.item_id
         ), scored AS (
-            SELECT user_id, microcat_id, region_id, item_id, latest,
+            SELECT user_id, microcat_id, region_id, item_id, latest, views, favorite,
+                   ($2 - latest) / $5 AS age_hours,
                    (1 + 1.5 * favorite::INT + 0.6 * ln(views + 1))
                        / pow(1 + ($2 - latest) / $3, 0.65) AS score
             FROM user_items JOIN items USING (item_id)
@@ -161,12 +167,12 @@ def prepare_long(db, cutoff):
                 USING (user_id, microcat_id, region_id)
             ANTI JOIN contacts USING (user_id, item_id)
         )
-        SELECT user_id, microcat_id, region_id, item_id,
+        SELECT user_id, microcat_id, region_id, item_id, views, favorite, age_hours,
                row_number() OVER (PARTITION BY user_id, microcat_id, region_id
                                   ORDER BY score DESC, latest DESC, item_id) AS rank
         FROM scored
         QUALIFY rank <= $4
-    """, [cutoff - 21 * 24 * HOUR, cutoff, 24 * HOUR, PERSONAL_LIMIT])
+    """, [cutoff - 21 * 24 * HOUR, cutoff, 24 * HOUR, PERSONAL_LIMIT, HOUR])
     print(f"Личная история за 21 день · {perf_counter() - started:.1f} с", flush=True)
 
 
@@ -228,7 +234,7 @@ def prepare_neighbors(db, cutoff):
             SELECT anchor_item_id, microcat_id, region_id, item_id, sum(weight) AS weight
             FROM pair_weights GROUP BY anchor_item_id, microcat_id, region_id, item_id
         )
-        SELECT anchor_item_id, microcat_id, region_id, item_id,
+        SELECT anchor_item_id, microcat_id, region_id, item_id, weight, coalesce(views, 0) AS views,
                row_number() OVER (PARTITION BY anchor_item_id, microcat_id, region_id
                                   ORDER BY weight / pow(5 + coalesce(views, 0), 0.35) DESC,
                                            item_id) AS rank
@@ -261,14 +267,17 @@ def rank_batch(db, model, limit):
         """
     if model in ("long", "hybrid"):
         personal_sql = """
-            UNION ALL
-            SELECT b.request_id, p.item_id, round(3e8 / (60 + p.rank))::BIGINT AS score
+            UNION ALL BY NAME
+            SELECT b.request_id, p.item_id, round(3e8 / (60 + p.rank))::BIGINT AS score,
+                   p.rank AS personal_rank, p.views AS personal_views,
+                   p.favorite::INT AS personal_favorite, p.age_hours
             FROM batch b JOIN long_items p USING (user_id, microcat_id, region_id)
             WHERE p.item_id <> b.anchor_item_id
         """
     neighbors_sql = """
-        UNION ALL
-        SELECT b.request_id, p.item_id, round(1.4e8 / (60 + p.rank))::BIGINT AS score
+        UNION ALL BY NAME
+        SELECT b.request_id, p.item_id, round(1.4e8 / (60 + p.rank))::BIGINT AS score,
+               p.rank AS neighbor_rank, p.weight AS pair_weight, p.views AS destination_views
         FROM batch b JOIN neighbors p USING (anchor_item_id, microcat_id, region_id)
         ANTI JOIN contacts c ON c.user_id = b.user_id AND c.item_id = p.item_id
         WHERE p.item_id <> b.anchor_item_id
@@ -276,10 +285,15 @@ def rank_batch(db, model, limit):
     popular_score = "1.0 / (60 + p.rank)"
     if model in ("long", "hybrid"):
         popular_score = "round(1e8 / (60 + p.rank))::BIGINT"
+    popular_features = ""
+    feature_aggregates = ""
+    if model == "hybrid":
+        popular_features = ", p.rank AS popular_rank, p.messages, p.favorites, p.views"
+        feature_aggregates = "".join(f", max({name}) AS {name}" for name in FEATURES[:-1])
     db.execute(f"""
         CREATE OR REPLACE TEMP TABLE ranked AS
         WITH candidates AS (
-            SELECT b.request_id, p.item_id, {popular_score} AS score
+            SELECT b.request_id, p.item_id, {popular_score} AS score {popular_features}
             FROM batch b JOIN popular p USING (microcat_id, region_id)
             ANTI JOIN contacts c ON c.user_id = b.user_id AND c.item_id = p.item_id
             WHERE p.item_id <> b.anchor_item_id
@@ -288,6 +302,7 @@ def rank_batch(db, model, limit):
         )
         SELECT request_id, item_id,
                row_number() OVER (PARTITION BY request_id ORDER BY sum(score) DESC, item_id) AS position
+               {feature_aggregates}
         FROM candidates GROUP BY request_id, item_id
         QUALIFY position <= $1
     """, [limit])
@@ -310,7 +325,7 @@ def rank_batch(db, model, limit):
         if not db.execute("SELECT EXISTS (FROM page)").fetchone()[0]:
             break
         db.execute("""
-            INSERT INTO ranked
+            INSERT INTO ranked (request_id, item_id, position)
             SELECT b.request_id, f.item_id,
                    b.n + row_number() OVER (PARTITION BY b.request_id ORDER BY f.slot) AS position
             FROM short b JOIN page f USING (microcat_id, region_id)
@@ -336,6 +351,50 @@ def rank_batch(db, model, limit):
         slot += POPULAR_LIMIT
 
 
+def candidate_features(db, with_labels=False):
+    import numpy as np
+
+    # Порядок строк используется и при записи предсказаний обратно в DuckDB.
+    features_sql = ", ".join(f"a.{name}::FLOAT AS {name}" for name in FEATURES)
+    targets_sql = ", (l.item_id IS NOT NULL)::UTINYINT AS target" if with_labels else ""
+    join_sql = "LEFT JOIN labels l USING (request_id, item_id)" if with_labels else ""
+    data = db.execute(f"""
+        SELECT {features_sql}{targets_sql}
+        FROM ranked a {join_sql}
+        ORDER BY a.request_id, a.position
+    """).fetchnumpy()
+    features = np.column_stack([np.ma.filled(data[name], np.nan) for name in FEATURES])
+    return features, data.get("target")
+
+
+def load_catboost(path):
+    from catboost import CatBoostClassifier
+
+    model = CatBoostClassifier()
+    model.load_model(str(path))
+    return model
+
+
+def rerank(db, model):
+    features, _ = candidate_features(db)
+    if not len(features):
+        return
+    scores = model.predict(features, prediction_type="RawFormulaVal", thread_count=4)
+    db.execute("""
+        CREATE OR REPLACE TEMP TABLE ranked AS
+        WITH candidates AS (
+            SELECT request_id, item_id, position,
+                   row_number() OVER (ORDER BY request_id, position) AS row_id
+            FROM ranked
+        ), predictions AS (
+            SELECT score, row_id FROM unnest($1::DOUBLE[]) WITH ORDINALITY AS p(score, row_id)
+        )
+        SELECT request_id, item_id,
+               row_number() OVER (PARTITION BY request_id ORDER BY score DESC, position) AS position
+        FROM candidates JOIN predictions USING (row_id)
+    """, [scores.tolist()])
+
+
 def prepare_batches(db):
     db.execute("""
         CREATE TEMP TABLE ordered_requests AS
@@ -353,7 +412,7 @@ def set_batch(db, start):
     """, [start, start + BATCH_SIZE])
 
 
-def export(db, data_dir, output_dir, model):
+def export(db, data_dir, output_dir, model, reranker=None):
     start_time = perf_counter()
     prepare_snapshot(db, data_dir, 0)
     prepare_contacts(db, 0)
@@ -379,10 +438,13 @@ def export(db, data_dir, output_dir, model):
             writer.writerow(("request_id", "item_ids"))
         for start in range(0, total, BATCH_SIZE):
             set_batch(db, start)
-            rank_batch(db, model, 10)
+            rank_batch(db, model, 100 if reranker else 10)
+            if reranker:
+                rerank(db, reranker)
             rows = db.execute("""
                 SELECT b.request_id, coalesce(string_agg(a.item_id::VARCHAR, ' ' ORDER BY a.position), '')
                 FROM batch b LEFT JOIN ranked a USING (request_id)
+                WHERE a.position <= 10 OR a.position IS NULL
                 GROUP BY b.request_id ORDER BY b.request_id
             """).fetchall()
             large.writerows(rows)
@@ -401,10 +463,11 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path("public_dataset"))
     parser.add_argument("--scratch", type=Path, default=Path(".scratch"))
     parser.add_argument("--output-dir", type=Path, default=Path("."))
-    parser.add_argument("--model", choices=MODELS, default="personal")
+    parser.add_argument("--model", choices=(*MODELS, "catboost"), default="personal")
     args = parser.parse_args()
+    reranker = load_catboost(args.scratch / "model.cbm") if args.model == "catboost" else None
     with connect(args.data_dir, args.scratch) as db:
-        export(db, args.data_dir, args.output_dir, args.model)
+        export(db, args.data_dir, args.output_dir, "hybrid" if reranker else args.model, reranker)
 
 
 if __name__ == "__main__":
