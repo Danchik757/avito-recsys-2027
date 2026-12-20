@@ -35,7 +35,7 @@ def read_overrides():
         result = {}
         for key, items in reader:
             if key in result:
-                raise ValueError(f"Повтор запроса в ансамбле: {key}")
+                raise ValueError(f"повтор запроса: {key}")
             result[key] = items
     return result
 
@@ -53,7 +53,7 @@ def replay(data, output):
             "SELECT request_id FROM read_parquet(?)", [str(data / "requests.parquet")]
         ).fetchall()}
     if not overrides.keys() <= small:
-        raise ValueError("Предикты ансамбля содержат запросы вне requests.parquet")
+        raise ValueError("лишние запросы")
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output) as temporary:
         stage = Path(temporary)
@@ -77,12 +77,12 @@ def replay(data, output):
                 if key in small:
                     small_writer.writerow(row)
         if git.returncode != 0:
-            raise RuntimeError(f"git show завершился с кодом {git.returncode}")
+            raise RuntimeError(f"git show: код {git.returncode}")
         if digest.hexdigest() != FALLBACK_SHA:
             raise ValueError(f"{FALLBACK}: неверная SHA-256")
         for name, expected in EXPECTED.items():
             if sha256(stage / name) != expected:
-                raise ValueError(f"{name}: восстановленный файл не совпадает с финальной выгрузкой")
+                raise ValueError(f"{name}: не совпал хеш")
         for name, expected in EXPECTED.items():
             (stage / name).replace(output / name)
             print(f"{expected}  {output / name}")

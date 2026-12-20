@@ -11,7 +11,7 @@ from export import parquet
 
 def run(args):
     if args.out.exists():
-        raise ValueError(f"Use a fresh output directory: {args.out}")
+        raise ValueError(f"папка занята: {args.out}")
     args.out.mkdir(parents=True)
     scratch = args.out / ".scratch_mapping"
     scratch.mkdir()
@@ -40,8 +40,7 @@ def run(args):
         db.execute("SET memory_limit = '9GB'")
         db.execute("SET max_temp_directory_size = '12GB'")
         db.execute("SET preserve_insertion_order = false")
-        candidate_pool.expand(db, main, 0, args.out, legacy_path=args.reference / "wider_0.parquet",
-                              require_retrieval=True, only_legacy=True, targets=False)
+        candidate_pool.expand(db, args.out, args.reference / "wider_0.parquet")
         reference = args.reference / "wider_latent_0.parquet"
         features = [name for name, *_ in db.execute("DESCRIBE FROM read_parquet(?)", [str(reference)]).fetchall()
                     if not name.endswith("_id") and name not in {"target", "n", "label"}]

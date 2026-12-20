@@ -31,7 +31,7 @@ def prepare(args):
     args.out.mkdir(parents=True, exist_ok=True)
     results = [args.out / f"{name}_0.parquet" for name in ("requests", "request_ids", "contacts", "baseline")]
     if any(path.exists() for path in results):
-        raise ValueError(f"Use a fresh output directory for prepare: {args.out}")
+        raise ValueError(f"папка занята: {args.out}")
     with main.connect(args.data, args.out / ".scratch") as db:
         db.execute("SET threads = ?", [args.threads])
         db.execute("SET memory_limit = '8GB'")
@@ -77,81 +77,6 @@ def prepare(args):
     print(f"cutoff 0 · {request_count:,} requests · {perf_counter() - started:.1f} s", flush=True)
 
 
-def expand(args):
-    sys.path.insert(0, str(args.project.resolve() / "src"))
-    import candidate_pool
-    import enrich
-    import main
-
-    started = perf_counter()
-    source = args.out / "retrieval_0.parquet"
-    if not source.is_file():
-        raise FileNotFoundError(source)
-    shards = args.out / "expanded_parts"
-    shards.mkdir(exist_ok=True)
-    with main.connect(args.data, args.out / ".expansion_tmp") as db:
-        db.execute("SET threads = ?", [args.threads])
-        db.execute("SET memory_limit = '12GB'")
-        db.execute("SET max_temp_directory_size = '20GB'")
-        db.execute("SET preserve_insertion_order = false")
-        candidate_pool.load_pool_inputs(db, main, 0, args.out)
-        candidate_pool.prepare_support(db, 0)
-        enrich.prepare_features(db, 0, export=True)
-        candidate_pool.retrieval_input(db, source, materialize=False)
-        print(f"source support · {perf_counter() - started:.1f} s", flush=True)
-        db.read_parquet(str(args.out / "requests_0.parquet")).create_view("all_test_requests")
-        db.read_parquet(str(args.out / "baseline_0.parquet")).create_view("all_test_baseline")
-        total = db.execute("SELECT coalesce(max(request_id), 0) FROM all_test_requests").fetchall()[0][0]
-        plan = dict(total=total, batch_size=args.batch_size, retrieval_bytes=source.stat().st_size)
-        plan_path = shards / "plan.json"
-        if plan_path.is_file() and json.loads(plan_path.read_text()) != plan:
-            raise ValueError(f"Part plan differs: {plan_path}")
-        plan_path.write_text(json.dumps(plan) + "\n")
-        for start in range(0, total, args.batch_size):
-            end = min(start + args.batch_size, total)
-            path = shards / f"part_{start:09d}.parquet"
-            if path.exists():
-                continue
-            for name in ("requests", "baseline"):
-                db.execute(f"""
-                    CREATE OR REPLACE VIEW {name} AS
-                    SELECT * FROM all_test_{name} WHERE request_id > {start} AND request_id <= {end}
-                """)
-            candidate_pool.assemble_pool(db, None, {}, reuse_sources=True)
-            parquet(db, f"SELECT * FROM ({enrich.enriched_query()}) ORDER BY request_id, position, item_id",
-                    path, (0, main.HOUR))
-            counts = db.execute("SELECT count(*), count(bm25_rank), count(rp3beta_rank), count(ease_rank) FROM pool").fetchall()[0]
-            print(f"expanded {end:,}/{total:,} · {perf_counter() - started:.1f} s · rows/BM25/RP3beta/EASE={counts}", flush=True)
-        (shards / "_SUCCESS").write_text(json.dumps(plan) + "\n")
-    print(f"expanded · {perf_counter() - started:.1f} s", flush=True)
-
-
-def align(args):
-    args.out.mkdir(parents=True, exist_ok=True)
-    scratch = args.out / ".align_tmp"
-    scratch.mkdir(exist_ok=True)
-    source = sorted(str(path) for path in args.features_path.glob("part_*.parquet")) if args.features_path.is_dir() else [str(args.features_path)]
-    if not source:
-        raise ValueError(f"No feature parts under {args.features_path}")
-    target = args.out / f"aligned_{args.family}_0.parquet"
-    if target.exists():
-        raise ValueError(f"Aligned features already exist: {target}")
-    with duckdb.connect() as db:
-        db.execute("SET threads = ?", [args.threads])
-        db.execute("SET memory_limit = '5GB'")
-        db.execute("SET temp_directory = ?", [str(scratch.resolve())])
-        db.execute("SET max_temp_directory_size = '4GB'")
-        parquet(db, """
-            SELECT t.request_id, f.* EXCLUDE (request_id)
-            FROM read_parquet(?) f
-            JOIN read_parquet(?) s ON s.request_id = f.request_id
-            JOIN read_parquet(?) t USING (external_id)
-            ORDER BY t.request_id, f.position, f.item_id
-        """, target, (source, str(args.source_map), str(args.request_map)))
-        n, n_rows = db.execute("SELECT count(DISTINCT request_id),count(*) FROM read_parquet(?)", [str(target)]).fetchall()[0]
-    print(f"{args.family} · {n:,} mapped requests · {n_rows:,} candidates · {target}", flush=True)
-
-
 def production_inputs(args, family):
     if family in args.family_feature:
         return [args.family_feature[family]]
@@ -164,8 +89,8 @@ def production_inputs(args, family):
         parts = sorted(str(path) for path in directory.glob("part_*.parquet"))
         if parts and (directory / "_SUCCESS").is_file():
             return parts
-        raise ValueError("Expanded feature construction is incomplete")
-    raise ValueError(f"Provide compatible features with --features-path for {family}")
+        raise ValueError("не все признаки готовы")
+    raise ValueError(f"нужен --features-path для {family}")
 
 
 def prediction_slice(db, config, qkeys, start, end, cache=None):
@@ -193,7 +118,7 @@ def prediction_slice(db, config, qkeys, start, end, cache=None):
     pos = rows.pop("original_position")
     queries = np.searchsorted(qkeys, request_ids)
     if len(queries) and (np.max(queries) >= len(qkeys) or not np.array_equal(qkeys[queries], request_ids)):
-        raise ValueError("Candidate IDs are inconsistent with the production request map")
+        raise ValueError("не совпадают request_id")
     x = np.empty((len(queries), len(features)), dtype=np.float32, order="F")
     for index, name in enumerate(features):
         x[:, index] = np.ma.filled(rows[name], np.nan)
@@ -227,10 +152,10 @@ def score(args):
         )
         configs.append((inputs, features, k, model))
     if blend and args.features_path and len({json.loads((d / "run.json").read_text())["family"] for d in directories}) > 1:
-        raise ValueError("A shared --features-path can only be used for models from the same pool family")
+        raise ValueError("разные наборы признаков")
     result = args.out / f"scored_{args.run.name}.csv"
     if result.exists():
-        raise ValueError(f"Output has already been published: {result}")
+        raise ValueError(f"уже есть {result}")
     partial = result.with_suffix(".partial")
     scratch = args.out / ".scoring_tmp"
     scratch.mkdir(exist_ok=True)
@@ -274,14 +199,14 @@ def csv_rows(path):
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.reader(stream, strict=True)
         if tuple(next(reader, ())) != COLUMNS:
-            raise ValueError(f"Invalid header: {path}")
+            raise ValueError(f"{path}: неверный заголовок")
         for number, row in enumerate(reader, 2):
             if len(row) != 2 or not row[0] or (row[1] and INT_IDS.fullmatch(row[1]) is None):
-                raise ValueError(f"Invalid row {number} in {path}")
+                raise ValueError(f"{path}:{number}: ошибка в строке")
             request_id, item_ids = row
             ids = [int(value) for value in item_ids.split()]
             if len(ids) != len(set(ids)):
-                raise ValueError(f"Repeated item ID on row {number} in {path}")
+                raise ValueError(f"{path}:{number}: повтор item_id")
             yield request_id, item_ids
 
 
@@ -289,7 +214,7 @@ def unique_csv(path):
     rows = {}
     for key, value in csv_rows(path):
         if key in rows:
-            raise ValueError(f"Repeated request ID in {path}: {key}")
+            raise ValueError(f"{path}: повтор {key}")
         rows[key] = value
     return rows
 
@@ -298,7 +223,7 @@ def merge(args):
     args.out.mkdir(parents=True, exist_ok=True)
     paths = [args.out / name for name in ("answer.csv", "answer_extra.csv")]
     if any(path.exists() for path in paths):
-        raise ValueError(f"Use a fresh output directory for merge: {args.out}")
+        raise ValueError(f"папка занята: {args.out}")
     overrides = unique_csv(args.scored)
     with duckdb.connect() as db:
         small_ids = {row[0] for row in db.execute(
@@ -319,7 +244,7 @@ def merge(args):
         large.writerow(COLUMNS)
         for request_id, base_items in csv_rows(args.fallback):
             if request_id in seen_large:
-                raise ValueError(f"Repeated request ID in fallback: {request_id}")
+                raise ValueError(f"повтор в базе: {request_id}")
             seen_large.add(request_id)
             item_ids = overrides.pop(request_id, base_items)
             # если выдача неполная, оставляем исходную
@@ -333,8 +258,7 @@ def merge(args):
                 small.writerow((request_id, item_ids))
                 seen_small.add(request_id)
     if overrides or seen_small != small_ids or partials[0].stat().st_size > 5_000_000:
-        raise ValueError(f"Merge requirements failed: unmatched overrides={len(overrides)}, "
-                         f"unmatched small={len(small_ids - seen_small)}, size={partials[0].stat().st_size}")
+        raise ValueError(f"без пары: {len(overrides)}, пропуски: {len(small_ids - seen_small)}, байт: {partials[0].stat().st_size}")
     for partial, path in zip(partials, paths):
         partial.replace(path)
     print(f"scored={len(replaced_groups):,} replaced={replaced:,} small_replaced={replaced_small:,}")
@@ -346,7 +270,7 @@ def check(args):
     small = output / "answer.csv"
     large = output / "answer_extra.csv"
     if small.stat().st_size > 5_000_000:
-        raise ValueError("answer.csv exceeds its 5,000,000-byte limit")
+        raise ValueError("answer.csv больше 5 МБ")
     scratch = output / ".validation_tmp"
     scratch.mkdir(exist_ok=True)
     with duckdb.connect() as db:
@@ -370,14 +294,14 @@ def check(args):
                        (SELECT count(*) - count(DISTINCT request_id) FROM {name})
             """).fetchall()[0]
             if invalid or missing or duplicates:
-                raise ValueError(f"{path}: unexpected={invalid}, missing={missing}, duplicate={duplicates}")
+                raise ValueError(f"{path}: лишних {invalid}, пропусков {missing}, повторов {duplicates}")
             print(f"{path.name} · {count:,} requests · {path.stat().st_size:,} bytes", flush=True)
         mismatched = db.execute("""
             SELECT count(*) FROM answer_0 a JOIN answer_1 b USING (request_id)
             WHERE a.item_ids <> b.item_ids
         """).fetchall()[0][0]
         if mismatched:
-            raise ValueError(f"Different order or IDs in {mismatched} common requests")
+            raise ValueError(f"расхождений: {mismatched}")
         db.read_parquet(str(args.data / "catalog.parquet")).create_view("catalog")
         db.read_parquet(str(args.data / "history.parquet")).create_view("history")
         db.execute("""
@@ -403,8 +327,7 @@ def check(args):
             ) h USING (user_id, item_id)
         """).fetchall()[0][0]
         if any(metrics[1:]) or contacted:
-            raise ValueError(f"Invalid suggestions: anchors={metrics[1]}, absent={metrics[2]}, "
-                             f"wrong group={metrics[3]}, prior contacts={contacted}")
+            raise ValueError(f"свои: {metrics[1]}, нет в каталоге: {metrics[2]}, другая группа: {metrics[3]}, контакты: {contacted}")
         short = db.execute("""
             SELECT count(*) FROM answer_1 WHERE len(string_split(nullif(item_ids, ''), ' ')) < 10 OR item_ids = ''
         """).fetchall()[0][0]
@@ -414,7 +337,7 @@ def check(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("prepare", "expand", "align", "score", "merge", "check"))
+    parser.add_argument("stage", choices=("prepare", "score", "merge", "check"))
     parser.add_argument("--project", type=Path, help="directory containing main.py")
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -424,27 +347,23 @@ def main():
     parser.add_argument("--runs-root", type=Path)
     parser.add_argument("--features-path", type=Path)
     parser.add_argument("--family-feature", metavar="FAMILY=PATH", action="append", default=[])
-    parser.add_argument("--family", choices=("baseline", "expanded", "augmented", "wider", "wider_latent"))
-    parser.add_argument("--source-map", type=Path)
     parser.add_argument("--request-map", type=Path)
     parser.add_argument("--scored", type=Path)
     parser.add_argument("--fallback", type=Path)
     args = parser.parse_args()
     if args.threads < 1 or args.batch_size < 1:
-        parser.error("--threads and --batch-size must be positive")
-    if args.stage in {"prepare", "expand"} and args.project is None:
-        parser.error("prepare and expand need --project")
-    if args.stage == "align" and not (args.features_path and args.family and args.source_map and args.request_map):
-        parser.error("align needs --features-path, --family, --source-map and --request-map")
+        parser.error("--threads и --batch-size должны быть больше нуля")
+    if args.stage == "prepare" and args.project is None:
+        parser.error("нужен --project")
     try:
         args.family_feature = dict(value.split("=", 1) for value in args.family_feature)
     except ValueError:
-        parser.error("--family-feature format is FAMILY=PATH")
+        parser.error("формат: --family-feature FAMILY=PATH")
     if args.stage == "score" and args.run is None:
-        parser.error("score needs --run")
+        parser.error("нужен --run")
     if args.stage == "merge" and (args.scored is None or args.fallback is None):
-        parser.error("merge needs --scored and --fallback")
-    {"prepare": prepare, "expand": expand, "align": align, "score": score, "merge": merge, "check": check}[args.stage](args)
+        parser.error("нужны --scored и --fallback")
+    {"prepare": prepare, "score": score, "merge": merge, "check": check}[args.stage](args)
 
 
 if __name__ == "__main__":

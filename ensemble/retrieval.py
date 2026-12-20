@@ -134,7 +134,7 @@ def fit_scores(name, args, R, binary, Q, user_rows):
         # память на шесть массивов и разреженную матрицу
         estimated_mib = len(keep) ** 2 * (6 * 8 + 8 + 4) / 2**20
         if estimated_mib > args.ease_memory_mib:
-            raise ValueError(f'EASE memory estimate {estimated_mib:.1f} MiB exceeds budget')
+            raise ValueError(f"мало памяти для EASE: нужно {estimated_mib:.1f} МБ")
         if len(keep) < 2:
             return sparse.csr_matrix(Q.shape), None, perf_counter() - start, 0.0
         model = EASE(l2=args.ease_l2)
@@ -281,7 +281,7 @@ def main():
     parser.add_argument('--mf-iterations', type=int, default=8)
     args = parser.parse_args()
     if args.top < 1 or args.threads < 1 or args.neighbors < 1 or args.ease_limit < 2:
-        parser.error('Invalid retrieval limits')
+        parser.error('неверные лимиты')
     run(args)
 
 

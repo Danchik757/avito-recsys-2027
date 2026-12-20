@@ -16,14 +16,14 @@ def request_ids(path):
         ids = db.execute("SELECT request_id FROM read_parquet(?)", [str(path)]).fetchall()
     required = {request[0] for request in ids}
     if len(required) != len(ids) or None in required:
-        raise ValueError(f"{path}: некорректные идентификаторы запросов")
+        raise ValueError(f"{path}: неверные request_id")
     return required
 
 
 def extract(extra_path, requests_path, output_path, expected_sha256):
     required = request_ids(requests_path)
     if extra_path.resolve() == output_path.resolve():
-        raise ValueError("Для малого CSV нужен отдельный путь")
+        raise ValueError("пути совпадают")
 
     selected = {}
     with extra_path.open(encoding="utf-8", newline="") as stream:
@@ -32,7 +32,7 @@ def extract(extra_path, requests_path, output_path, expected_sha256):
             raise ValueError(f"{extra_path}: неверный заголовок")
         for number, row in enumerate(reader, 2):
             if len(row) != 2:
-                raise ValueError(f"{extra_path}:{number}: ожидаются две колонки")
+                raise ValueError(f"{extra_path}:{number}: нужно две колонки")
             request_id, item_ids = row
             if request_id in required:
                 if request_id in selected:
@@ -40,7 +40,7 @@ def extract(extra_path, requests_path, output_path, expected_sha256):
                 selected[request_id] = item_ids
     missing = required - selected.keys()
     if missing:
-        raise ValueError(f"{extra_path}: отсутствуют {len(missing):,} малых запросов")
+        raise ValueError(f"{extra_path}: пропущено {len(missing):,} запросов")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output_path.parent) as temporary:

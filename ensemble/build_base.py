@@ -87,7 +87,7 @@ def base(data_dir, output_dir, batch_size):
                 str(data_dir / "requests.parquet")
             ]).fetchone()[0]
             if total != requests_count:
-                raise ValueError(f"В полном списке найдено {total} из {requests_count} запросов")
+                raise ValueError(f"запросов: {total} из {requests_count}")
             write_parquet(db, "SELECT *, 0::BIGINT AS n FROM requests", stage / "requests_0.parquet")
             write_parquet(db, "SELECT * FROM contacts", stage / "contacts_0.parquet")
             write_parquet(db, "SELECT * FROM request_ids", stage / "request_ids.parquet")

@@ -232,7 +232,7 @@ def validate(db):
         SELECT invalid,(SELECT count(*) FROM bad_order) FROM checks
     """).fetchone()
     if any(result):
-        raise ValueError(f"Недопустимые кандидаты или позиции: {result}")
+        raise ValueError(f"ошибка в выдаче: {result}")
 
 
 def prepare_output(db, cutoff, graph_columns):
@@ -251,7 +251,7 @@ def prepare_output(db, cutoff, graph_columns):
                 "graph_score", "graph_users", "graph_seeds", "rrf_score")
     missing = (set(expected) - {"position"}) - existing
     if missing:
-        raise ValueError(f"В alt_rich отсутствуют признаки: {sorted(missing)}")
+        raise ValueError(f"нет признаков: {sorted(missing)}")
     base = []
     contextual = {
         "same_location": "(r.anchor_location_id=i.location_id)::INT",
@@ -312,7 +312,7 @@ def run(hours, data_dir, root):
                 WHERE p.target IS DISTINCT FROM (l.item_id IS NOT NULL)::UTINYINT
             """,[str(part)]).fetchone()[0]
             if bad:
-                raise ValueError(f"Несовпадение target с labels у {bad} кандидатов")
+                raise ValueError(f"не совпало меток: {bad}")
         part.replace(destination)
     print(f"{destination} · {perf_counter()-started:.1f} с",flush=True)
 

@@ -9,7 +9,7 @@ import duckdb
 def validate_format(path, limit=None):
     size = path.stat().st_size
     if limit is not None and size > limit:
-        raise ValueError(f"{path}: {size:,} байт превышают лимит {limit:,}")
+        raise ValueError(f"{path}: {size:,} > {limit:,} байт")
     digest = hashlib.sha256()
     with path.open("rb") as file:
         for chunk in iter(lambda: file.read(1024 * 1024), b""):
@@ -22,7 +22,7 @@ def validate_format(path, limit=None):
         count = short = 0
         for line, row in enumerate(reader, 2):
             if len(row) != 2 or row[0] <= previous:
-                raise ValueError(f"{path}:{line}: неверный формат или порядок request_id")
+                raise ValueError(f"{path}:{line}: ошибка в request_id")
             previous = row[0]
             items = tuple(map(int, row[1].split())) if row[1] else ()
             if (
@@ -30,7 +30,7 @@ def validate_format(path, limit=None):
                 or row[1] != " ".join(map(str, items))
                 or any(not -(2**63) <= item < 2**63 for item in items)
             ):
-                raise ValueError(f"{path}:{line}: неверный список item_ids")
+                raise ValueError(f"{path}:{line}: ошибка в item_ids")
             count += 1
             short += len(items) < 10
     print(f"{path} · {size:,} байт · {count:,} строк · {short:,} коротких "

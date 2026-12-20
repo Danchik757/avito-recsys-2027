@@ -1,146 +1,26 @@
-"""отбор кандидатов и расчёт признаков"""
-
-import argparse
-import sys
-from pathlib import Path
-from time import perf_counter, sleep
-
-from categories import MICROCATEGORIES
+from export import parquet
 
 HOUR = 3_600_000_000
-
-
-def copy(db, query, path, params=()):
-    partial = path.with_suffix(".partial")
-    db.execute(f"COPY ({query}) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)", [*params, str(partial)])
-    partial.replace(path)
-
-
-def control_requests(db, project, hours, out, sealed):
-    cutoff = hours * HOUR
-    elapsed = perf_counter()
-    setup_control_snapshot(db, cutoff)
-    db.execute("SELECT EXISTS (FROM requests)").fetchone()
-    print(f"{hours} snapshot · {perf_counter() - elapsed:.1f}s", flush=True)
-    project.prepare_contacts(db, cutoff)
-    import validation
-    validation.prepare_labels(db, cutoff)
-    copy(db, """
-        SELECT r.*, l.n FROM active_requests r JOIN label_counts l USING (request_id)
-        ORDER BY request_id
-    """, out / f"requests_{hours}.parquet")
-    sealed.mkdir(parents=True, exist_ok=True)
-    copy(db, "SELECT * FROM labels", sealed / f"labels_{hours}.parquet")
-    db.execute("CREATE OR REPLACE TEMP TABLE cohort_requests AS SELECT * FROM active_requests")
-    db.execute("CREATE OR REPLACE TEMP VIEW active_requests AS SELECT * FROM cohort_requests")
-    db.execute("DROP TABLE labels")
-    print(f"{hours} control inputs ready · {perf_counter() - elapsed:.1f}s", flush=True)
-
-
-def setup_control_snapshot(db, cutoff):
-    # берём данные из последнего события
-    db.execute(f"""
-        CREATE TEMP TABLE possible_items AS
-        SELECT DISTINCT item_id FROM history
-        WHERE microcat_id IN {MICROCATEGORIES} AND event_time_offset_us <= $1
-    """, [cutoff])
-    db.execute(f"""
-        CREATE TEMP TABLE items AS
-        SELECT item_id, meta.mc AS microcat_id, meta.rg AS region_id, meta.loc AS location_id
-        FROM (
-            SELECT item_id,
-                   arg_max(struct_pack(mc := microcat_id, rg := region_id, loc := location_id),
-                           struct_pack(t := event_time_offset_us,
-                                       mc := microcat_id, rg := region_id, loc := location_id)) AS meta
-            FROM history SEMI JOIN possible_items USING (item_id)
-            WHERE event_time_offset_us <= $1 GROUP BY item_id
-        )
-    """, [cutoff])
-    db.execute("DROP TABLE possible_items")
-    db.execute(f"""
-        CREATE TEMP TABLE requests AS
-        WITH anchors AS (
-            SELECT user_id, microcat_id, region_id,
-                   arg_max(item_id, struct_pack(t := event_time_offset_us,
-                                                i := -CAST(item_id AS HUGEINT))) AS anchor_item_id
-            FROM history
-            WHERE event_time_offset_us BETWEEN $1 AND $2
-              AND event_type = 'view' AND region_id IS NOT NULL AND microcat_id IN {MICROCATEGORIES}
-            GROUP BY user_id, microcat_id, region_id
-        )
-        SELECT row_number() OVER (ORDER BY a.user_id, a.microcat_id, a.region_id) AS request_id,
-               a.*, i.location_id AS anchor_location_id
-        FROM anchors a LEFT JOIN items i ON i.item_id = a.anchor_item_id
-    """, [cutoff - 6 * HOUR, cutoff])
-
-
-def control_baseline(db, project, hours, out):
-    cutoff = hours * HOUR
-    project.prepare_candidates(db, cutoff, ("hybrid",))
-    project.prepare_fallback(db)
-    project.prepare_item_context(db, cutoff)
-    save_baseline(db, project, hours, out)
-
-
-def save_baseline(db, project, hours, out):
-    n = project.prepare_batches(db)
-    if n > project.BATCH_SIZE:
-        raise ValueError(f"{n} positive control requests exceed one baseline batch")
-    project.set_batch(db, 0)
-    project.rank_batch(db, "hybrid", 100, extended=True)
-    copy(db, """
-        SELECT b.request_id,b.user_id,b.anchor_item_id,b.microcat_id,b.region_id,
-               a.* EXCLUDE (request_id)
-        FROM ranked a JOIN batch b USING (request_id)
-        ORDER BY request_id, position
-    """, out / f"baseline_{hours}.parquet")
-
-
 RETRIEVAL_SOURCES = ("bm25", "tfidf", "cosine", "userknn", "rp3beta", "p3alpha", "ease")
 LEGACY_WEIGHT = 1.4
 
 
-def load_pool_inputs(db, project, hours, out, include_baseline=True):
-    cutoff = hours * HOUR
-    db.read_parquet(str(out / f"requests_{hours}.parquet")).create_view("requests")
-    if include_baseline:
-        db.read_parquet(str(out / f"baseline_{hours}.parquet")).create_view("baseline")
+def load_inputs(db, out):
+    import main
+
+    for name in ("requests", "baseline"):
+        db.read_parquet(str(out / f"{name}_0.parquet")).create_view(name)
     db.execute("""
         CREATE TEMP TABLE request_groups AS SELECT DISTINCT microcat_id,region_id FROM requests;
         CREATE TEMP VIEW active_requests AS SELECT * FROM requests;
+        CREATE TEMP VIEW items AS SELECT item_id,microcat_id,region_id,location_id
+        FROM catalog SEMI JOIN request_groups USING (microcat_id,region_id)
     """)
-    if hours:
-        db.execute("""
-            CREATE TEMP TABLE possible_items AS
-            SELECT DISTINCT item_id FROM history SEMI JOIN request_groups USING (microcat_id,region_id)
-            WHERE event_time_offset_us <= $1
-        """, [cutoff])
-        db.execute("""
-            CREATE TEMP TABLE items AS
-            WITH last_metadata AS (
-                SELECT item_id,
-                       arg_max(struct_pack(mc := microcat_id, rg := region_id, loc := location_id),
-                               struct_pack(t := event_time_offset_us,
-                                           mc := microcat_id, rg := region_id, loc := location_id)) AS meta
-                FROM history SEMI JOIN possible_items USING (item_id)
-                WHERE event_time_offset_us <= $1
-                GROUP BY item_id
-            )
-            SELECT m.item_id, m.meta.mc AS microcat_id, m.meta.rg AS region_id, m.meta.loc AS location_id
-            FROM last_metadata m
-            SEMI JOIN request_groups g ON g.microcat_id=m.meta.mc AND g.region_id=m.meta.rg
-        """, [cutoff])
-        db.execute("DROP TABLE possible_items")
-    else:
-        db.execute("""
-            CREATE TEMP VIEW items AS SELECT item_id,microcat_id,region_id,location_id
-            FROM catalog SEMI JOIN request_groups USING (microcat_id,region_id)
-        """)
-    contacts = out / f"contacts_{hours}.parquet"
-    if contacts.is_file():
-        db.read_parquet(str(contacts)).create_view("contacts")
-    else:
-        project.prepare_contacts(db, cutoff)
+    main.prepare_contacts(db, 0)
+    db.execute("""
+        CREATE TEMP TABLE retrieval_sources AS
+        SELECT request_id,item_id,source,score,source_rank FROM read_parquet(?)
+    """, [str(out / "retrieval_0.parquet")])
 
 
 def prepare_support(db, cutoff):
@@ -261,69 +141,17 @@ def prepare_support(db, cutoff):
     """)
 
 
-def baseline_from_support(db, project, hours, out):
-    project.prepare_fallback(db)
-    context = """
-        i.location_id,coalesce(c.daily_views,0) AS daily_views,
-        coalesce(c.daily_messages,0) AS daily_messages,c.last_event_age_hours
-    """
-    for name, query in (
-        ("popular", "SELECT p.* EXCLUDE (location_id,popular_rank),p.popular_rank AS rank,{context} "
-                    "FROM item_popularity p JOIN items i USING (item_id) "
-                    "LEFT JOIN item_context_full c USING (item_id) WHERE p.popular_rank<=150"),
-        ("long_items", "SELECT p.user_id,p.microcat_id,p.region_id,p.item_id,"
-                       "p.personal_rank AS rank,p.personal_views AS views,p.personal_favorite AS favorite,"
-                       "p.age_hours,{context} FROM personal_support p JOIN items i USING (item_id) "
-                       "LEFT JOIN item_context_full c USING (item_id) WHERE p.personal_rank<=80"),
-        ("neighbors", "SELECT n.anchor_item_id,n.microcat_id,n.region_id,n.item_id,"
-                      "n.neighbor_rank AS rank,n.pair_weight AS weight,coalesce(c.destination_views,0) AS views,"
-                      "{context} FROM neighbor_support n JOIN items i USING (item_id) "
-                      "LEFT JOIN item_context_full c USING (item_id) WHERE n.neighbor_rank<=60"),
-    ):
-        db.execute(f"CREATE OR REPLACE TEMP VIEW {name} AS " + query.format(context=context))
-    db.execute(f"""
-        CREATE OR REPLACE TEMP TABLE fallback AS
-        SELECT f.*, {context}
-        FROM fallback f JOIN items i USING (item_id) LEFT JOIN item_context_full c USING (item_id)
+def assemble_pool(db, legacy_path):
+    names = {name: 0.35 for name in RETRIEVAL_SOURCES}
+    names["legacy_wide"] = LEGACY_WEIGHT
+    db.read_parquet(str(legacy_path)).create_view("legacy_rankings")
+    db.execute("""
+        CREATE OR REPLACE TEMP VIEW retrieval AS
+        SELECT request_id,item_id,source,score,source_rank FROM retrieval_sources
+        UNION ALL
+        SELECT request_id,item_id,'legacy_wide',1.0/(60+position),position
+        FROM legacy_rankings WHERE position<=200
     """)
-    save_baseline(db, project, hours, out)
-
-
-
-def retrieval_input(db, source_path, materialize):
-    if source_path is not None and source_path.is_file():
-        if materialize:
-            db.execute("""
-                CREATE OR REPLACE TEMP TABLE retrieval_sources AS
-                SELECT request_id,item_id,source,score,source_rank FROM read_parquet(?)
-            """, [str(source_path)])
-        else:
-            db.read_parquet(str(source_path)).create_view("retrieval_sources", replace=True)
-    else:
-        db.execute("""
-            CREATE OR REPLACE TEMP VIEW retrieval_sources AS
-            SELECT 0::BIGINT request_id,0::INT item_id,'' source,0::FLOAT score,0::INT source_rank
-            WHERE false
-        """)
-
-
-def assemble_pool(db, source_path, retrieval_weights, legacy_path=None, reuse_sources=False):
-    names = {name: 0.35 for name in RETRIEVAL_SOURCES} | retrieval_weights
-    if legacy_path is not None:
-        names["legacy_wide"] = LEGACY_WEIGHT
-    if not reuse_sources:
-        retrieval_input(db, source_path, materialize=False)
-    if legacy_path is not None:
-        db.read_parquet(str(legacy_path)).create_view("legacy_rankings")
-        db.execute("""
-            CREATE OR REPLACE TEMP VIEW retrieval AS
-            SELECT request_id,item_id,source,score,source_rank FROM retrieval_sources
-            UNION ALL
-            SELECT request_id,item_id,'legacy_wide',1.0/(60+position),position
-            FROM legacy_rankings WHERE position<=200
-        """)
-    else:
-        db.execute("CREATE OR REPLACE TEMP VIEW retrieval AS FROM retrieval_sources")
     db.execute("""
         CREATE OR REPLACE TEMP TABLE graph_sources AS
         SELECT r.request_id,r.item_id,r.source,min(r.source_rank) AS source_rank,max(r.score) AS score
@@ -411,106 +239,16 @@ def assemble_pool(db, source_path, retrieval_weights, legacy_path=None, reuse_so
     """)
 
 
-def expand(db, project, hours, out, legacy_path=None, require_retrieval=False,
-           only_legacy=False, targets=True, wait_retrieval=0, deferred_legacy=None):
+def expand(db, out, legacy_path):
     import enrich
 
-    elapsed = perf_counter()
-    cutoff = hours * HOUR
-    load_pool_inputs(db, project, hours, out)
-    print(f"{hours} metadata, requests and contacts · {perf_counter()-elapsed:.1f}s", flush=True)
-    prepare_support(db, cutoff)
-    print(f"{hours} full original source support · {perf_counter()-elapsed:.1f}s", flush=True)
-    source_path = out / f"retrieval_{hours}.parquet"
-    wait_end = perf_counter() + wait_retrieval
-    while not source_path.is_file() and perf_counter() < wait_end:
-        sleep(2)
-    use_retrieval = source_path.is_file()
-    if require_retrieval and not use_retrieval:
-        raise FileNotFoundError(source_path)
-    retrieval_input(db, source_path if use_retrieval else None, materialize=True)
-    source_counts = None
-    for variant in ("expanded", "expanded_legacy"):
-        path = None
-        if variant == "expanded_legacy":
-            path = legacy_path
-            if path is None and deferred_legacy is not None and deferred_legacy.is_file():
-                path = deferred_legacy
-        if (variant == "expanded_legacy" and path is None) or (only_legacy and path is None):
-            continue
-        if variant == "expanded_legacy" and not only_legacy:
-            for table in ("item_stats", "interests", "groups", "location_views",
-                          "favorite_locations", "enrichment_anchors", "anchor_contacts"):
-                db.execute(f"DROP TABLE {table}")
-        assemble_pool(db, None, {}, path, reuse_sources=True)
-        counts = dict(db.execute("""
-            SELECT source,count(*) FROM graph_sources WHERE source <> 'legacy_wide' GROUP BY source
-        """).fetchall())
-        if require_retrieval and not counts:
-            raise ValueError(f"No valid retrieval candidates for {variant} at {hours}h")
-        if source_counts is not None and counts != source_counts:
-            raise ValueError(f"Retrieval input changed between the two variants at {hours}h")
-        source_counts = counts
-        print(f"{hours} {variant} eligible nominees by retrieval source {dict(sorted(counts.items()))}",
-              flush=True)
-        enrich.prepare_features(db, cutoff)
-        labels = out / f"labels_{hours}.parquet"
-        query = enrich.enriched_query()
-        if targets and labels.is_file():
-            db.read_parquet(str(labels)).create_view("public_labels", replace=True)
-            query = f"""SELECT p.*,(l.item_id IS NOT NULL)::UTINYINT AS target
-                        FROM ({query}) p LEFT JOIN public_labels l USING (request_id,item_id)"""
-        copy(db, f"SELECT * FROM ({query}) ORDER BY request_id,position",
-             out / f"{variant}_{hours}.parquet", (cutoff, HOUR))
-        print(f"{hours} {variant} pool ready · {perf_counter()-elapsed:.1f}s"
-              f" · retrieval {'loaded' if use_retrieval else 'absent'}", flush=True)
+    load_inputs(db, out)
+    prepare_support(db, 0)
+    assemble_pool(db, legacy_path)
+    if not db.execute("SELECT 1 FROM graph_sources WHERE source <> 'legacy_wide' LIMIT 1").fetchone():
+        raise ValueError("нет кандидатов")
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project", required=True, type=Path)
-    parser.add_argument("--data", type=Path)
-    parser.add_argument("--hours", required=True, type=int)
-    parser.add_argument("--out", default=Path("slices"), type=Path)
-    parser.add_argument("--sealed", default=Path("sealed"), type=Path)
-    parser.add_argument("--stage", choices=("control", "control-requests", "baseline", "expand"), required=True)
-    parser.add_argument("--threads", type=int, default=2)
-    parser.add_argument("--memory", default="2GB")
-    parser.add_argument("--spill", default="1GB")
-    parser.add_argument("--legacy", type=Path)
-    parser.add_argument("--deferred-legacy", type=Path)
-    parser.add_argument("--require-retrieval", action="store_true")
-    parser.add_argument("--wait-retrieval", type=int, default=0)
-    parser.add_argument("--only-legacy", action="store_true")
-    parser.add_argument("--no-targets", action="store_true")
-    args = parser.parse_args()
-    if args.only_legacy and not args.legacy:
-        parser.error("--only-legacy requires --legacy")
-    args.out.mkdir(parents=True, exist_ok=True)
-    sys.dont_write_bytecode = True
-    sys.path.insert(0, str(args.project.resolve() / "src"))
-    import main as project
-    data = args.data or args.project / "public_dataset"
-    with project.connect(data, args.out / ".scratch" / f"{args.stage}_{args.hours}") as db:
-        db.execute("SET threads=?", [args.threads])
-        db.execute("SET memory_limit=?", [args.memory])
-        db.execute("SET max_temp_directory_size=?", [args.spill])
-        db.execute("SET preserve_insertion_order=false")
-        db.execute("SET enable_progress_bar=false")
-        if args.stage in ("control", "control-requests"):
-            if args.hours != -60:
-                parser.error("control uses the fixed -60 hour cutoff")
-            control_requests(db, project, args.hours, args.out, args.sealed)
-            if args.stage == "control":
-                control_baseline(db, project, args.hours, args.out)
-        elif args.stage == "baseline":
-            load_pool_inputs(db, project, args.hours, args.out, include_baseline=False)
-            prepare_support(db, args.hours * HOUR)
-            baseline_from_support(db, project, args.hours, args.out)
-        else:
-            expand(db, project, args.hours, args.out, args.legacy,
-                   args.require_retrieval, args.only_legacy, not args.no_targets,
-                   args.wait_retrieval, args.deferred_legacy)
-
-
-if __name__ == "__main__":
-    main()
+    enrich.prepare_features(db, 0)
+    query = enrich.enriched_query()
+    parquet(db, f"SELECT * FROM ({query}) ORDER BY request_id,position",
+            out / "expanded_legacy_0.parquet", (0, HOUR))

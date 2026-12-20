@@ -12,7 +12,7 @@ from export import parquet
 
 def run(args):
     if args.out.exists():
-        raise ValueError(f"Use a new output directory: {args.out}")
+        raise ValueError(f"папка занята: {args.out}")
     args.out.mkdir(parents=True)
     scratch = args.out / ".prepare_tmp"
     scratch.mkdir()

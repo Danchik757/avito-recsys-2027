@@ -91,7 +91,7 @@ def fit_als(db):
         SELECT count(*), count(DISTINCT user_id), count(DISTINCT item_id) FROM interactions
     """).fetchone()
     if pairs > MAX_PAIRS or num_users + num_items > MAX_FACTORS:
-        raise MemoryError(f"Категория выходит за лимит: {pairs:,} пар, {num_users:,} пользователей, {num_items:,} объявлений")
+        raise MemoryError(f"лимит категории: {pairs:,} пар, {num_users:,} пользователей, {num_items:,} объявлений")
     if pairs == 0:
         return None
     rows = db.execute("SELECT * FROM interactions ORDER BY user_id, item_id").fetchnumpy()
@@ -128,7 +128,7 @@ def load_skipgram():
         library = source.with_suffix(".so")
         command = ["g++", "-march=native", "-shared", "-fPIC"]
     else:
-        raise RuntimeError(f"Skip-gram поддерживает macOS arm64 и Linux x86_64, получено {system} {architecture}")
+        raise RuntimeError(f"нет поддержки {system} {architecture}")
     if not library.is_file() or source.stat().st_mtime_ns > library.stat().st_mtime_ns:
         with TemporaryDirectory(dir=source.parent) as temporary:
             staged = Path(temporary) / library.name
@@ -172,7 +172,7 @@ def fit_i2v(db):
     if not len(items):
         return None
     if len(items) > MAX_FACTORS:
-        raise MemoryError(f"Словарь Item2Vec выходит за лимит: {len(items):,} объявлений")
+        raise MemoryError(f"слишком большой словарь: {len(items):,}")
 
     native = load_skipgram()
     probability = np.empty(len(items), dtype=np.float32)
@@ -194,7 +194,7 @@ def fit_i2v(db):
                                   probability, aliases, state, processed, total)
             processed += len(encoded)
     if processed != total or not np.isfinite(inputs).all():
-        raise RuntimeError("Некорректный результат обучения Item2Vec")
+        raise RuntimeError("ошибка обучения Item2Vec")
     return ItemVectors(items, inputs)
 
 

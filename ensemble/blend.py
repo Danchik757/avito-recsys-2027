@@ -26,7 +26,7 @@ def build_union(results):
     first = results[0][0]
     for data, _ in results[1:]:
         if not (np.array_equal(data.queries, first.queries) and np.array_equal(data.ideal_count, first.ideal_count)):
-            raise ValueError("Разные запросы или разметка на входах ансамбля")
+            raise ValueError("разные запросы или метки")
     dtype = np.dtype([("query", np.int32), ("item", np.int64)])
     keys = [np.rec.fromarrays([data.query, data.item], dtype=dtype) for data, _ in results]
     offsets = np.cumsum([0, *(len(k) for k in keys)])
