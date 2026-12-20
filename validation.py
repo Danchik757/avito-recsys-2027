@@ -5,6 +5,7 @@ from time import perf_counter
 from main import (
     BATCH_SIZE,
     HOUR,
+    MODELS,
     connect,
     prepare_batches,
     prepare_candidates,
@@ -65,7 +66,7 @@ def evaluate(db, model, total, positive):
     recall = ndcg = full = empty = 0
     for start in range(0, positive, BATCH_SIZE):
         set_batch(db, start)
-        rank_batch(db, model == "personal", 100)
+        rank_batch(db, model, 100)
         batch_recall, batch_ndcg, batch_full, batch_empty = batch_metrics(db)
         recall += batch_recall
         ndcg += batch_ndcg
@@ -85,7 +86,7 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path("public_dataset"))
     parser.add_argument("--scratch", type=Path, default=Path(".scratch"))
     parser.add_argument("--cutoff-hours", type=int, choices=(-48, -24), default=-48)
-    parser.add_argument("--model", choices=("baseline", "personal", "both"), default="both")
+    parser.add_argument("--model", choices=(*MODELS, "both", "all"), default="all")
     args = parser.parse_args()
     started = perf_counter()
     cutoff = args.cutoff_hours * HOUR
@@ -97,10 +98,12 @@ def main():
         prepare_labels(db, cutoff)
         positive = prepare_batches(db)
         print(f"С метками {positive:,} запросов", flush=True)
-        prepare_candidates(db, cutoff, args.model != "baseline")
+        models = MODELS if args.model == "all" else (args.model,)
+        if args.model == "both":
+            models = ("baseline", "personal")
+        prepare_candidates(db, cutoff, models)
         prepare_fallback(db)
         print(f"Подготовка заняла {perf_counter() - started:.1f} с", flush=True)
-        models = ("baseline", "personal") if args.model == "both" else (args.model,)
         for model in models:
             evaluate(db, model, total, positive)
 
