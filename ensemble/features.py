@@ -1,5 +1,3 @@
-"""Rebuild wider_latent K500 for public test requests in the experimental categories."""
-
 import argparse
 import sys
 from pathlib import Path

@@ -78,7 +78,7 @@ static void sample_update(
         vst1q_f32(output + j, vfmaq_n_f32(old_output, vld1q_f32(input + j), step));
     }
 #else
-    // Четыре независимые цепочки FMA и попарная сумма совпадают с NEON.
+    // порядок сложения важен для точности
     float accum[4]{};
     for (int j = 0; j < dimensions; j += 4) {
         for (int lane = 0; lane < 4; ++lane) {

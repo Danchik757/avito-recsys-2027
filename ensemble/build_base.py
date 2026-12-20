@@ -24,7 +24,7 @@ def prepare_export(db, data_dir, pool, cutoff=0, request_path=None, limit=None):
             SEMI JOIN read_parquet($1) saved USING (request_id)
             ORDER BY request_id LIMIT coalesce($2, 9223372036854775807)
         """, [str(request_path), limit])
-    # Внутренний номер сортируется один раз, внешние ID нужны только при записи CSV.
+    # исходные номера нужны только при записи
     db.execute("""
         CREATE TEMP TABLE request_ids AS
         SELECT request_id AS external_id,

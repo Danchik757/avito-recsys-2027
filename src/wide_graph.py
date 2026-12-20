@@ -153,7 +153,7 @@ def rank_requests(db):
     own = ", ".join(PAIR_MODES)
     ranks = ", ".join(f"max(rank) FILTER (WHERE mode = '{mode}') AS wide_rank_{mode}" for mode in MODES)
     diagnostic_top = " OR ".join(f"wide_rank_{mode} <= 100" for mode in MODES)
-    # Считаем ранги порциями, сохраняя все запросы пользователя в одной порции.
+    # запросы покупателя считаем вместе
     request_count = db.execute("SELECT count(*) FROM requests").fetchone()[0]
     partitions = max(1, (request_count + 1999) // 2000)
     query = f"""

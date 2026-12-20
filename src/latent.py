@@ -13,7 +13,7 @@ from main import HOUR, connect
 
 
 FACTORS = 64
-# Лимиты на одну категорию защищают память обучения вне DuckDB.
+# лимиты на категорию
 MAX_PAIRS = 12_000_000
 MAX_FACTORS = 1_500_000
 

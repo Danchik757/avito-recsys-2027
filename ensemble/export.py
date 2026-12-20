@@ -1,5 +1,3 @@
-"""Prepare cutoff-zero inputs and assemble checked submission files."""
-
 import argparse
 import csv
 import json
@@ -127,7 +125,6 @@ def expand(args):
 
 
 def align(args):
-    """Rekey cutoff-zero features by known external request IDs before combining pools."""
     args.out.mkdir(parents=True, exist_ok=True)
     scratch = args.out / ".align_tmp"
     scratch.mkdir(exist_ok=True)
@@ -296,7 +293,6 @@ def unique_csv(path):
 
 
 def merge(args):
-    """Use scored requests as overrides and write the small CSV from the same rows."""
     args.out.mkdir(parents=True, exist_ok=True)
     paths = [args.out / name for name in ("answer.csv", "answer_extra.csv")]
     if any(path.exists() for path in paths):
@@ -324,7 +320,7 @@ def merge(args):
                 raise ValueError(f"Repeated request ID in fallback: {request_id}")
             seen_large.add(request_id)
             item_ids = overrides.pop(request_id, base_items)
-            # Keep fallback if the override output is incomplete for this request.
+            # если выдача неполная, оставляем исходную
             if len(item_ids.split()) < len(base_items.split()):
                 item_ids = base_items
             if item_ids != base_items:

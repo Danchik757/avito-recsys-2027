@@ -36,7 +36,7 @@ def prepare_graph(db, cutoff):
         SELECT user_id, item_id AS seed_id, microcat_id, region_id, item_id, 0::DECIMAL(18, 12) AS weight
         FROM history WHERE false
     """)
-    # Разбиваем по пользователям, сохраняя последовательность просмотров каждого целиком.
+    # все просмотры покупателя идут вместе
     for part in range(8):
         db.execute("""
             INSERT INTO contributions

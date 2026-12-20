@@ -191,7 +191,7 @@ def prepare_neighbors(db, cutoff, views_only=False):
         SELECT a.anchor_item_id, a.microcat_id, a.region_id, i.item_id, 0::HUGEINT AS weight
         FROM anchors a CROSS JOIN items i WHERE false
     """)
-    # Хеш по пользователю сохраняет его последовательность целиком и снижает пик памяти.
+    # не делим историю покупателя
     partitions = 8
     event_filter = "AND h.event_type = 'view'" if views_only else ""
     for part in range(partitions):
@@ -287,7 +287,7 @@ def prepare_item_context(db, cutoff):
 
 
 def prepare_fallback(db):
-    # Номер в группе позволяет добирать каталог порциями только для коротких выдач.
+    # дополняем только короткие списки
     db.execute("""
         CREATE TEMP TABLE fallback AS
         SELECT i.microcat_id, i.region_id, i.item_id,

@@ -1,5 +1,3 @@
-"""Build the augmented pool for official test requests within the evaluated microcategories."""
-
 import argparse
 import sys
 from pathlib import Path

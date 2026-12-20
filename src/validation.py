@@ -2,7 +2,7 @@ from main import HOUR
 
 
 def prepare_labels(db, cutoff):
-    # Признаки используют события до T включительно, метки берутся из (T, T + 24 ч].
+    # события на границе идут в признаки
     db.execute("""
         CREATE TEMP TABLE labels AS
         WITH messages AS (
@@ -22,7 +22,7 @@ def prepare_labels(db, cutoff):
         CREATE TEMP TABLE label_counts AS
         SELECT request_id, count(*) AS n FROM labels GROUP BY request_id
     """)
-    # Ранжируем только запросы с метками, остальные дают ноль при общем усреднении.
+    # запросы без меток дают ноль
     db.execute("""
         CREATE TEMP VIEW active_requests AS
         SELECT r.* FROM requests r SEMI JOIN label_counts USING (request_id)

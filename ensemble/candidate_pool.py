@@ -1,4 +1,3 @@
-"""Reproduce the original Hybrid retrieval and calculate features for expanded pools."""
 import argparse
 import sys
 from pathlib import Path
@@ -37,7 +36,7 @@ def control_requests(db, project, hours, out, sealed):
 
 
 def setup_control_snapshot(db, cutoff):
-    # The canonical metadata is read from the latest event, across all categories.
+    # берём данные из последнего события
     db.execute(f"""
         CREATE TEMP TABLE possible_items AS
         SELECT DISTINCT item_id FROM history
@@ -143,7 +142,7 @@ def load_pool_inputs(db, project, hours, out, include_baseline=True):
 
 
 def prepare_support(db, cutoff):
-    """Compute full source support; truncation applies only to nomination."""
+    # ограничиваем только отбор кандидатов
     db.execute("""
         CREATE TEMP TABLE item_popularity AS
         WITH visitors AS (
@@ -261,7 +260,6 @@ def prepare_support(db, cutoff):
 
 
 def baseline_from_support(db, project, hours, out):
-    """Use the original serving query with the untruncated source tables."""
     project.prepare_fallback(db)
     context = """
         i.location_id,coalesce(c.daily_views,0) AS daily_views,

@@ -1,5 +1,3 @@
-"""Temporal collaborative candidate generators, trained separately by category and region."""
-
 import argparse
 import gc
 import json
@@ -131,7 +129,7 @@ def fit_scores(name, args, R, binary, Q, user_rows):
         from recpack.algorithms import EASE
         counts = np.asarray(binary.sum(axis=0)).ravel()
         keep = np.lexsort((np.arange(len(counts)), -counts))[:args.ease_limit]
-        # Estimate 6 dense float64 work arrays plus the float64 CSR result and its int32 indices.
+        # память на шесть массивов и разреженную матрицу
         estimated_mib = len(keep) ** 2 * (6 * 8 + 8 + 4) / 2**20
         if estimated_mib > args.ease_memory_mib:
             raise ValueError(f'EASE memory estimate {estimated_mib:.1f} MiB exceeds budget')
