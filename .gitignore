@@ -10,3 +10,7 @@
 /src/*
 !/src/*.py
 !/src/*.cpp
+
+!/images/
+/images/*
+!/images/cover.png
