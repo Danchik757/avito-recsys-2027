@@ -1,6 +1,6 @@
 ![Avito RecSys 2027](images/cover.png)
 
-**Stepik · NDCG@10 — 0,17091**
+**NDCG@10 = 0,17091**
 
 [Ответ](answer.csv)
 
