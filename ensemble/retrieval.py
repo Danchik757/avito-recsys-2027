@@ -1,3 +1,5 @@
+"""поиск похожих объявлений по категориям"""
+
 import argparse
 import gc
 import json

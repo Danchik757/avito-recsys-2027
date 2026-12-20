@@ -1,3 +1,5 @@
+"""отбор кандидатов и расчёт признаков"""
+
 import argparse
 import sys
 from pathlib import Path

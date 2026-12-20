@@ -1,3 +1,5 @@
+"""сборка и проверка ответов"""
+
 import argparse
 import csv
 import json

@@ -1,3 +1,5 @@
+"""объединение списков кандидатов"""
+
 import argparse
 import sys
 from pathlib import Path

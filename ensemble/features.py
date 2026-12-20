@@ -1,3 +1,5 @@
+"""признаки для тестовых запросов"""
+
 import argparse
 import sys
 from pathlib import Path
