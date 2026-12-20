@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 
 
-ANSWER_SHA256 = "0a89b91c10a917bef2cd27615427c31ed5550a1d6746bd0e41a5ed55eb4f800f"
+ANSWER_SHA256 = "2805224d572bb0f8a78fb6fa6db7b00cb194b24b3176113cb93877be5a9fba51"
 HEADER = ("request_id", "item_ids")
 
 

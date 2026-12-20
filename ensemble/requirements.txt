@@ -1,0 +1,4 @@
+-r ../requirements.txt
+lightgbm==4.7.0
+similaripy==0.7.0
+recpack==0.3.6

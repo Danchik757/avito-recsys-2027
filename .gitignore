@@ -8,3 +8,14 @@
 /src/*
 !/src/*.py
 !/src/*.cpp
+!/answer.csv
+!/ensemble/
+/ensemble/*
+!/ensemble/*.py
+!/ensemble/scored_*.csv
+!/ensemble/reference_code/
+!/ensemble/weights/
+!/ensemble/runs/
+__pycache__/
+*.pyc
+!/ensemble/requirements.txt
