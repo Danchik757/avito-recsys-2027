@@ -4,7 +4,6 @@ scipy==1.18.1
 implicit==0.7.3
 threadpoolctl==3.8.0
 pandas==3.1.2
-lightgbm==4.7.0
+lightgbm[scikit-learn]==4.7.0
 similaripy==0.7.0
-scikit-learn==1.6.1
 catboost==1.2.10

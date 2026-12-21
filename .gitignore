@@ -13,3 +13,5 @@
 !/images/
 /images/*
 !/images/cover.png
+
+!/experiments.csv
