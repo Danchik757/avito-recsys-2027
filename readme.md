@@ -4,15 +4,13 @@
 
 [Ответ](answer.csv) · [Полная выдача](answer_extra.csv)
 
-## выбор
+## Решение
 
-1. берем популярные объявления, историю покупателя и объявления, которые часто смотрят вместе с текущим
-2. оставляем тот же регион и микрокатегорию, ремуваем текущее объявление и те, по которым покупатель уже писал продавцу
-3. за основу берем выдачу catboost, для запросов в 3 категориях пересортировываем до 200 объявлений двумя моделями lightgbm
+Берём популярные объявления, историю покупателя и совместные просмотры. Оставляем объявления из того же региона и микрокатегории. Исключаем текущую карточку и объявления, по которым покупатель уже писал продавцу. За основу берём выдачу CatBoost. Для 8 631 запроса две модели LightGBM пересортировывают до 200 кандидатов.
 
-## проверка
+## Проверка
 
-делаем проверку, по каким объявлениям покупатель впервые написал продавцу за следующий день
+Оцениваем первые сообщения продавцам в течение суток после среза. В таблице учтены запросы с подходящими контактами в трёх микрокатегориях.
 
 | Срез | Запросы | NDCG@10 | Recall@100 |
 |---|---:|---:|---:|
@@ -21,8 +19,9 @@
 
 [CatBoost](src/base.py) · [LightGBM](src/train.py) · [Сравнение моделей](experiment.ipynb)
 
-## Запуск
+## Пересчёт из исходных данных
 
+Распакуйте [данные задания](https://disk.yandex.ru/d/YHEYBQ3mEMhQwg/public_dataset.zip) в `public_dataset/`. Нужны Python 3.12 и компилятор C++17 для Item2Vec. Запускайте команды из корня репозитория.
 
 ```bash
 python -m pip install -r requirements.txt
@@ -37,11 +36,14 @@ python src/audit.py output
 
 Для результата на Stepik 0,17091 использован исходный снимок признаков LightGBM. В нём пять файлов `augmented_*.parquet`, четыре файла `labels_*.parquet` и таблица `ids.parquet`. Признаки и метки хранятся отдельно, их контрольные суммы записаны в [snapshot.json](models/snapshot.json).
 
-В чистой рабочей папке с `public_dataset/` выполните
+Архив снимка доступен владельцу проекта на `vg-iai` в папке `~/recsys_20261220_2300/verify_0100/release/`. Для запуска нужны исходные данные в `public_dataset/` и установленный `requirements.txt`. Из чистой копии репозитория на сервере выполните
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=1 PYTHONHASHSEED=42
-python src/prepare.py --snapshot /путь/к/снимку
+snapshot_dir="$HOME/recsys_20261220_2300/verify_0100/release"
+(cd "$snapshot_dir" && sha256sum -c avito-recsys-2027-snapshot.tar.sha256)
+tar -xf "$snapshot_dir/avito-recsys-2027-snapshot.tar"
+python src/prepare.py --snapshot original_features
 python src/base.py
 python src/train.py
 python src/predict.py work/models
