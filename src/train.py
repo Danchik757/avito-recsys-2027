@@ -1,3 +1,4 @@
+import argparse
 import json
 from pathlib import Path
 
@@ -70,10 +71,11 @@ def load_models(folder):
     return [lgb.Booster(model_file=str(folder / f"{name}.txt")) for name in ("tuned", "base")]
 
 
-def rank(rows, models):
+def rank(rows, models, weights=None):
     x = rows[FEATURES].to_numpy()
     scores = np.zeros(len(rows), dtype=np.float32)
-    weights = (.75, .25) if len(models) == 2 else (1.,)
+    if weights is None:
+        weights = (.75, .25) if len(models) == 2 else (1.,)
     for model, weight in zip(models, weights, strict=True):
         pred = pd.Series(model.predict(x, num_threads=4).astype("float32"), index=rows.index)
         groups = pred.groupby(rows.request_id)
@@ -100,7 +102,24 @@ def metrics(ranked, counts):
     return pd.DataFrame({"ndcg": dcg / ideal, "recall": hits.reindex(counts.index, fill_value=0) / counts})
 
 
+def compare_weights(root):
+    tuned, base = load_models(root / "models")
+    dev = [labeled(root, hour) for hour in DEV]
+    for weight in (0., .25, .50, .75, 1.):
+        scores = []
+        for rows, counts in dev:
+            ranked = rank(rows, [tuned, base], (weight, 1 - weight))
+            scores.extend(metrics(ranked, counts).ndcg)
+        print(f"вес модели после подбора {weight:.2f} · NDCG@10 {np.mean(scores):.6f}")
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compare", action="store_true")
+    args = parser.parse_args()
+    if args.compare:
+        compare_weights(WORK)
+        raise SystemExit
     models = load_models(train())
     hours = (*DEV, CONTROL) if (WORK / f"augmented_{CONTROL}.parquet").is_file() else DEV
     for hour in hours:

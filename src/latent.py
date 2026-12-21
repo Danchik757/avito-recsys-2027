@@ -1,6 +1,3 @@
-import ctypes
-import platform
-import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -34,7 +31,7 @@ class Sentences:
                         yield tokens
                     tokens = []
                 user = next_user
-                tokens.append(item)
+                tokens.append(str(item))
         if tokens:
             yield tokens
 
@@ -103,84 +100,21 @@ class ItemVectors:
         self.norms[self.norms == 0] = 1
 
 
-def load_skipgram():
-    source = Path(__file__).with_name("skipgram.cpp")
-    system, architecture = platform.system(), platform.machine()
-    if (system, architecture) == ("Darwin", "arm64"):
-        library = source.with_suffix(".dylib")
-        command = ["clang++", "-arch", "arm64", "-dynamiclib"]
-    elif (system, architecture) == ("Linux", "x86_64"):
-        library = source.with_suffix(".so")
-        command = ["g++", "-march=native", "-shared", "-fPIC"]
-    else:
-        raise RuntimeError(f"нет поддержки {system} {architecture}")
-    if not library.is_file() or source.stat().st_mtime_ns > library.stat().st_mtime_ns:
-        with TemporaryDirectory(dir=source.parent) as temporary:
-            staged = Path(temporary) / library.name
-            subprocess.run([*command, "-std=c++17", "-O3", str(source), "-o", str(staged)], check=True)
-            staged.replace(library)
-    native = ctypes.CDLL(str(library.resolve()))
-    array = np.ctypeslib.ndpointer
-    u32 = array(dtype=np.uint32, ndim=1, flags="C_CONTIGUOUS")
-    u64 = array(dtype=np.uint64, ndim=1, flags="C_CONTIGUOUS")
-    f32 = array(dtype=np.float32, flags="C_CONTIGUOUS")
-    native.skipgram_alias.argtypes = [u64, ctypes.c_uint32, f32, u32]
-    native.skipgram_alias.restype = None
-    native.skipgram_train.argtypes = [
-        u32, u32, ctypes.c_uint32, f32, f32, ctypes.c_uint32, f32, u32, u64,
-        ctypes.c_uint64, ctypes.c_uint64,
-    ]
-    native.skipgram_train.restype = None
-    return native
-
-
-def sentence_batches(db, items):
-    tokens = []
-    offsets = [0]
-    for sentence in Sentences(db):
-        tokens.extend(sentence)
-        offsets.append(len(tokens))
-        if len(tokens) >= 65536:
-            yield np.searchsorted(items, tokens).astype(np.uint32), np.asarray(offsets, dtype=np.uint32)
-            tokens.clear()
-            offsets[:] = [0]
-    if tokens:
-        yield np.searchsorted(items, tokens).astype(np.uint32), np.asarray(offsets, dtype=np.uint32)
-
-
 def fit_i2v(db):
-    data = db.execute("""
-        SELECT item_id, count(*)::UBIGINT AS frequency
-        FROM events WHERE event_type = 'view' GROUP BY item_id ORDER BY item_id
-    """).fetchnumpy()
-    items, counts = data["item_id"], data["frequency"]
-    if not len(items):
-        return None
-    if len(items) > MAX_FACTORS:
-        raise MemoryError(f"слишком большой словарь: {len(items):,}")
+    from gensim.models import Word2Vec
 
-    native = load_skipgram()
-    probability = np.empty(len(items), dtype=np.float32)
-    aliases = np.empty(len(items), dtype=np.uint32)
-    native.skipgram_alias(counts, len(items), probability, aliases)
-    seed = 42
-    rng = np.random.default_rng(seed)
-    inputs = rng.random((len(items), FACTORS), dtype=np.float32)
-    inputs -= np.float32(0.5)
-    inputs /= np.float32(FACTORS)
-    outputs = np.zeros_like(inputs)
-    state = np.array([seed], dtype=np.uint64)
-    epochs = 3
-    total = int(counts.sum()) * epochs
-    processed = 0
-    for _ in range(epochs):
-        for encoded, boundaries in sentence_batches(db, items):
-            native.skipgram_train(encoded, boundaries, len(boundaries) - 1, inputs, outputs, len(items),
-                                  probability, aliases, state, processed, total)
-            processed += len(encoded)
-    if processed != total or not np.isfinite(inputs).all():
-        raise RuntimeError("ошибка обучения Item2Vec")
-    return ItemVectors(items, inputs)
+    size = db.execute("SELECT count(DISTINCT item_id) FROM events WHERE event_type = 'view'").fetchone()[0]
+    if not size:
+        return None
+    if size > MAX_FACTORS:
+        raise MemoryError(f"слишком большой словарь: {size:,}")
+
+    model = Word2Vec(sentences=Sentences(db), sg=1, vector_size=FACTORS,
+                     window=10, min_count=1, negative=5, sample=0,
+                     seed=42, workers=1, epochs=3)
+    items = np.asarray(model.wv.index_to_key, dtype=np.int64)
+    order = np.argsort(items)
+    return ItemVectors(items[order], model.wv.vectors[order])
 
 
 def profiles(db, category, vectors):

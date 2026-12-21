@@ -8,3 +8,4 @@ lightgbm[scikit-learn]==4.7.0
 similaripy==0.7.0
 catboost==1.2.10
 optuna==5.1.0
+gensim==4.4.0

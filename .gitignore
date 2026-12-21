@@ -1,17 +1,18 @@
-/*
-!/.gitignore
-!/requirements.txt
-!/readme.md
-!/answer.csv
-!/answer_extra.csv
-!/models/
-!/src/
-/src/*
-!/src/*.py
-!/src/*.cpp
+.venv/
+__pycache__/
+*.py[cod]
+*.dylib
+*.so
+.DS_Store
+*.log
 
-!/images/
-/images/*
-!/images/cover.png
-
-!/experiments.csv
+/public_dataset/
+/work/
+/output/
+/.research/
+/.scratch/
+/ensemble/
+/AGENTS.md
+/Задание и план.md
+/План выполнения.md
+/src/extra.txt
