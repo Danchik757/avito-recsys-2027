@@ -2,9 +2,21 @@
 
 **NDCG@10 — 0,17091**
 
-**[Исходный код](src/)** · [Подготовка признаков](src/prepare.py) · [Обучение CatBoost](src/base.py) · [Обучение LightGBM](src/train.py) · [Сборка CSV](src/predict.py)
+**[Исходный код](src/)** · [Подготовка признаков](src/prepare.py) · [Обучение CatBoost](src/base.py) · [Обучение LightGBM](src/train.py) · [Сборка CSV](src/assemble.py)
 
 [Ответ](answer.csv) · [Полная выдача](answer_extra.csv)
+
+## Повтор результата 0,17091
+
+Скачайте репозиторий через **Code → Download ZIP** и запустите из его корня. Нужен только Python 3.10 или новее.
+
+```bash
+python src/assemble.py
+cmp output/answer.csv answer.csv
+cmp output/answer_extra.csv answer_extra.csv
+```
+
+Команда собирает оба CSV из сохранённой выдачи CatBoost, прогнозов LightGBM и списка запросов в `models/`. Для сборки достаточно файлов GitHub. При совпадении `cmp` ничего не выводит.
 
 ## Решение
 
@@ -19,8 +31,6 @@
 | Подбор | 6 112 | 0,1915 | 0,4532 |
 | Контроль | 1 260 | 0,2154 | 0,4892 |
 
-[CatBoost](src/base.py) · [LightGBM](src/train.py) · [Сравнение моделей](experiment.ipynb)
-
 ## Пересчёт из исходных данных
 
 Распакуйте [данные задания](https://disk.yandex.ru/d/YHEYBQ3mEMhQwg/public_dataset.zip) в `public_dataset/`. Нужны Python 3.12 и компилятор C++17 для Item2Vec. Запускайте команды из корня репозитория.
@@ -34,7 +44,7 @@ python src/predict.py work/models
 python src/audit.py output
 ```
 
-## Побайтовый повтор результата
+## Переобучение с исходным снимком признаков
 
 Для результата на Stepik 0,17091 использован исходный снимок признаков LightGBM. В нём пять файлов `augmented_*.parquet`, четыре файла `labels_*.parquet` и таблица `ids.parquet`. Признаки и метки хранятся отдельно, их контрольные суммы записаны в [snapshot.json](models/snapshot.json).
 

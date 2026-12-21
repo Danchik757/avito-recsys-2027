@@ -2,7 +2,6 @@
 !/.gitignore
 !/requirements.txt
 !/readme.md
-!/experiment.ipynb
 !/answer.csv
 !/answer_extra.csv
 !/models/
