@@ -14,29 +14,29 @@ DEV = (-168, -144)
 CONTROL = -60
 
 
-def read_rows(root, hour, start=0, end=2**63 - 1):
+def read_rows(root, hour, start=0, end=2**63 - 1, k=200):
     columns = ", ".join(f'p."{name}"::FLOAT AS "{name}"' for name in FEATURES)
     path = root / f"augmented_{hour}.parquet"
     return duckdb.execute(f"""
         SELECT request_id, item_id, position AS pos, {columns}
         FROM read_parquet(?) p
-        WHERE position <= 200 AND request_id > ? AND request_id <= ?
+        WHERE position <= ? AND request_id > ? AND request_id <= ?
         ORDER BY request_id, position, item_id
-    """, [str(path), start, end]).df()
+    """, [str(path), k, start, end]).df()
 
 
-def labeled(root, hour):
-    rows = read_rows(root, hour)
+def labeled(root, hour, k=200):
+    rows = read_rows(root, hour, k=k)
     labels = duckdb.read_parquet(str(root / f"labels_{hour}.parquet")).df()
     keys = ["request_id", "item_id"]
     rows["hit"] = pd.MultiIndex.from_frame(rows[keys]).isin(pd.MultiIndex.from_frame(labels[keys]))
     return rows, labels.groupby("request_id").size()
 
 
-def dataset(root, hours):
+def training_arrays(slices, k):
     parts, groups = [], []
-    for h in hours:
-        rows, _ = labeled(root, h)
+    for rows, _ in slices:
+        rows = rows[rows.pos <= k]
         counts = rows.groupby("request_id").hit.agg(["sum", "size"])
         mixed = counts[(counts["sum"] > 0) & (counts["sum"] < counts["size"])]
         parts.append(rows[rows.request_id.isin(mixed.index)])
@@ -46,8 +46,8 @@ def dataset(root, hours):
 
 
 def train(root=WORK):
-    x, y, groups = dataset(root, TRAIN)
-    xv, yv, valid_groups = dataset(root, DEV)
+    x, y, groups = training_arrays((labeled(root, h) for h in TRAIN), 200)
+    xv, yv, valid_groups = training_arrays((labeled(root, h) for h in DEV), 200)
     output = root / "models"
     output.mkdir(exist_ok=True)
     params = {
@@ -87,12 +87,16 @@ def rank(rows, models):
 
 def evaluate(root, hour, models):
     rows, counts = labeled(root, hour)
-    top = rank(rows, models).groupby("request_id").head(10)
+    return metrics(rank(rows, models), counts)
+
+
+def metrics(ranked, counts):
+    top = ranked.groupby("request_id").head(10)
     discounts = 1 / np.log2(np.arange(2, 12))
     gain = top.hit * discounts[top.groupby("request_id").cumcount()]
     ideal = discounts.cumsum()[counts.clip(upper=10).to_numpy() - 1]
     dcg = gain.groupby(top.request_id).sum().reindex(counts.index, fill_value=0)
-    hits = rows[rows.pos <= 100].groupby("request_id").hit.sum()
+    hits = ranked[ranked.pos <= 100].groupby("request_id").hit.sum()
     return pd.DataFrame({"ndcg": dcg / ideal, "recall": hits.reindex(counts.index, fill_value=0) / counts})
 
 
