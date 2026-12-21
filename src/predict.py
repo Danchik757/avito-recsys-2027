@@ -5,7 +5,7 @@ from pathlib import Path
 
 import duckdb
 
-from train import MODELS, WORK, load_models, rank, read_rows
+from train import WORK, load_models, rank, read_rows
 
 
 def predict(root, models):
@@ -24,7 +24,7 @@ def predict(root, models):
     return result
 
 
-def save(predictions, out, folder=MODELS, data=Path("public_dataset")):
+def save(predictions, out, folder=WORK / "models", data=Path("public_dataset")):
     ids = set(duckdb.read_parquet(str(data / "requests.parquet")).df().request_id)
     if not predictions.keys() <= ids:
         raise ValueError("лишние запросы")
@@ -48,5 +48,5 @@ def save(predictions, out, folder=MODELS, data=Path("public_dataset")):
 
 
 if __name__ == "__main__":
-    folder = Path(sys.argv[1]) if len(sys.argv) > 1 else MODELS
+    folder = Path(sys.argv[1]) if len(sys.argv) > 1 else WORK / "models"
     save(predict(WORK, load_models(folder)), Path("output"), folder)
