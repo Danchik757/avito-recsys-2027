@@ -2,6 +2,8 @@
 
 **NDCG@10 — 0,17091**
 
+**[Исходный код](src/)** · [Подготовка признаков](src/prepare.py) · [Обучение CatBoost](src/base.py) · [Обучение LightGBM](src/train.py) · [Сборка CSV](src/predict.py)
+
 [Ответ](answer.csv) · [Полная выдача](answer_extra.csv)
 
 ## Решение
